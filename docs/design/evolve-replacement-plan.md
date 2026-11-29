@@ -399,6 +399,8 @@ registry/curation 快照 + README 回滚步骤）。
 `de_channel_send` 各出现一次"。本机没有无扰动的会话工具枚举 RPC（`tool/list` 等均 404），所以用的
 替代证据是：插件树三行 active + 当前 boot 无重复注册 + evolve 路由 404。**UI 级工具清单仍未逐项截图**。
 
+| 8 | 卸载后的仪表回归 | `dsh-memory-inject` 的 `observe` config 判据仍要求 `evolve.injectMemory=false`，而 evolve 段已删 ⇒ 每天 rc=1。改为「evolve 段缺失 = 正确状态」，kickstart 后台账最后一行 `verdict=pass`、作业 rc=0；dsplugins commit `87c3b90`，106 tests |
+
 **保留的东西**：`dsplugins/dsh-memory-evolve` 源码目录（未删，git 历史仍在）；
 `com.echerlos.los-memory-import`（300 s 导入器）继续跑——语料已冻结，它是"有人手工改 markdown"
 时的安全网，成本可忽略。
