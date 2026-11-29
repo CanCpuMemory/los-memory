@@ -246,6 +246,10 @@ invalidates_on}`。
   全局，`project` 轨用 SQL `DESC + LIMIT 40` 取**最新** 40 条；`daily` 只给计数。
   `--project` 显式给空白 ⇒ exit 2 `project_required`（**不允许**退化成"不过滤"把别的项目 KEY 混进来）。
 - **冲突只给 id**：`conflicts.open` 是待裁决提案的计数与 id，不含正文——提案不是规范记忆。
+- **打包是硬优先级，没有配额**：preferences → project_facts → global_facts → recent_project。
+  实测 dsfolder（475 条 key）在 2,000 token 下只发出 6 条偏好 + 15 条 key，
+  `global_facts` / `recent_project` 为 0（`sections` 如实显示）。按节保底是 recipe 的演进项，
+  不是当前行为——不要把它读成"这些轨没有内容"。
 - **诚实边界**：账本没有 principal/私密列，`principal` 进键但**不能**过滤行，构建结果**始终**含
   `degraded: ["principal_not_enforced"]`（可能还有别的降级）；未做 LLM 总结与 handoff 结构。
 
