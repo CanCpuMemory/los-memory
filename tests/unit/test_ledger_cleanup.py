@@ -259,3 +259,26 @@ def test_restore_refuses_a_non_archived_unit(tmp_path: Path) -> None:
         assert raised.value.detail_code == "unit_not_archived"
     finally:
         conn.close()
+
+
+def test_cli_apply_dry_run_writes_neither_ledger_nor_state(tmp_path: Path, capsys) -> None:
+    db = tmp_path / "s.sqlite3"
+    conn, ledger = open_ledger(db)
+    try:
+        first, second = duplicates(ledger)
+        plan = build_plan(ledger)
+    finally:
+        conn.close()
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+    ledger_path = tmp_path / "cleanup.jsonl"
+    assert invoke(["cleanup", "apply", "--plan", str(plan_file), "--yes",
+                   "--dry-run", "--ledger", str(ledger_path)], db) == 0
+    capsys.readouterr()
+    assert not ledger_path.exists(), "a dry run must not write the audit ledger"
+    conn, ledger = open_ledger(db)
+    try:
+        assert ledger.get_unit(first).state == "active"
+        assert ledger.get_unit(second).state == "active"
+    finally:
+        conn.close()

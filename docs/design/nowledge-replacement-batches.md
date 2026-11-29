@@ -217,7 +217,7 @@ Nowledge 有 40+ 子命令，替代不等于逐个复刻。**必需**：写入�
 > （`plan_id=sha256(recipe,inputs,actions)`），apply 用同一 inputs 重建并比对，动作变化即
 > `plan_stale` 且零写入；可执行动作只有可逆 archive（精确重复/槽位冲突），近重复只进 review；
 > 台账 `cleanup-ledger.jsonl` 记录 expected/actual；revert 校验 revision 后 restore。
-> 现网 11k 实测：actions=0、review=2、3 s。**未做**：merge 候选聚类（仍需人工）、erase 跨投影对账。
+> 现网 11k 实测：actions=0、review=2、3 s；台账行在事务提交后写。**未做**：merge 候选聚类（仍需人工）、erase 跨投影对账。
 
 - **目的**：把"删或留"升级为"可逆、可审计、可回读"的生命周期，这是 Nowledge 与 los-memory 差距最大的一条**语义**能力。
 - **依赖**：B3。

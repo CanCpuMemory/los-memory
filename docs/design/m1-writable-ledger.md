@@ -143,7 +143,7 @@ python3 -m memory_tool mem import-evolve --root ~/.dsh/memories --db <临时库>
 
 ## 6. 测试
 
-`tests/unit/test_ledger_{store,import,cli,snapshot,export,lifecycle,bundle,handoff}.py`：**159 条**（`lifecycle` 20 条见 §9；`bundle` 21 条见 §10；`handoff` 21 条见 §11；`cleanup` 11 条见 §12；`export` 9 条是回退面），`python3 -m pytest tests/unit/test_ledger_store.py tests/unit/test_ledger_import.py tests/unit/test_ledger_cli.py tests/unit/test_ledger_snapshot.py tests/unit/test_ledger_export.py tests/unit/test_ledger_lifecycle.py tests/unit/test_ledger_bundle.py tests/unit/test_ledger_handoff.py tests/unit/test_ledger_cleanup.py -q`。
+`tests/unit/test_ledger_{store,import,cli,snapshot,export,lifecycle,bundle,handoff}.py`：**160 条**（`lifecycle` 20 条见 §9；`bundle` 21 条见 §10；`handoff` 21 条见 §11；`cleanup` 12 条见 §12；`export` 9 条是回退面），`python3 -m pytest tests/unit/test_ledger_store.py tests/unit/test_ledger_import.py tests/unit/test_ledger_cli.py tests/unit/test_ledger_snapshot.py tests/unit/test_ledger_export.py tests/unit/test_ledger_lifecycle.py tests/unit/test_ledger_bundle.py tests/unit/test_ledger_handoff.py tests/unit/test_ledger_cleanup.py -q`。
 
 **已修的缺陷（2026-11-13 真库联调发现）**：`_render_track` 的预算按**正文**长度计费，而 `summary` 模式只发摘要 ⇒ 340 条摘要（32.7k 字符）被判超 200k 预算、`truncated=130`；注入侧不看 `truncated` 就等于**静默丢条**。修法 = 按实际发射字符计费（`full` 分支才按正文）。回归 `test_budget_is_charged_for_what_is_emitted_not_the_body` / `test_truncation_follows_the_title_budget` / `test_full_mode_budget_still_charges_the_body`：把旧实现放回去前两条必红，把 `full` 分支改成按摘要计第三条必红（两种变异均已实测）。
 负向控制（每条都验证"守卫坏掉就会红"）：同 slot 第二个 add 必须把旧条 deprecated 且 `same_slot_multi_active==0`；**同名 slot 换 project 不得被弃**；重复 add 幂等且 revisions 不增；supersede 链只剩一个 active；archive 后 list 不含而 expand 可读；replace 打在 archived 上被拒；空 content ⇒ exit 2；库缺失 ⇒ exit 2 且**不创建文件**；dry-run 前后 events/revisions 不变且缺失库不被创建；events 历史行逐字节不变；`§` 行内不切（并断言 naive split 会切）；导入第二遍 created=0；`[supersedes:]` 落成真边；改文变修订不变单元；symlink 别名只导一次；TODOS 计数且零导入；`--only` 生效；语料根缺失 ⇒ exit 2；`mem` 不落 profile 库（重定向 HOME 验）。
@@ -310,6 +310,7 @@ missing、改 claim status、借别的 unit 的 revision_id、代码 revision �
   track+scope 分桶、每桶只看最近 60 条（`near_dup_window` 明示），避免 O(n²) 失控。
 - **台账**：`~/.dsh/memory-inject/cleanup-ledger.jsonl`，一行一次 apply/revert，含
   `plan_id` / `actor` / `inputs` / `applied[{unit_id,code,expected,actual}]` / `restored`。
+  台账行在 **DB 事务提交之后**写（回滚的 apply 不留假记录）；`--dry-run` 既不写台账也不提交。
 - **dry-run**：`apply --dry-run` 在事务内执行并回滚，且**不写台账**；revert 同理。
 - **未做**：merge 候选聚类（近重复只复核）、erase 的跨投影对账、把审核结论接回 `hygiene_verify`
   的抽样面。它们不阻塞当前可逆闭环。
@@ -317,6 +318,6 @@ missing、改 claim status、借别的 unit 的 revision_id、代码 revision �
 现网实测（2026-11-29，11,116 active）：`plan` 用时 ~3 s，`actions=0`、`review=2`
 （账本没有精确重复/槽位冲突；两条近重复只提名）。
 
-测试：`tests/unit/test_ledger_cleanup.py`（11 例：plan 内容寻址、无关写入不失效、apply 归档+台账、
+测试：`tests/unit/test_ledger_cleanup.py`（12 例：plan 内容寻址、无关写入不失效、apply 归档+台账、
 stale 计划零写入、revert 恢复、revert 冲突、近重复只复核、project 隔离、缺 `--yes` exit 2、
 CLI plan→apply→revert 闭环、restore 拒绝非 archived）。

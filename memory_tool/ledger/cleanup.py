@@ -270,13 +270,14 @@ def apply_plan(ledger, plan: dict[str, Any], *, actor: str = "owner",
         "applied": applied,
     }
     if write_ledger:
-        _append_ledger(ledger_path, record)
+        append_ledger_record(ledger_path, record)
     return {
         "ok": True,
         "plan_id": plan["plan_id"],
         "applied": applied,
         "counts": {"applied": len(applied)},
         "ledger": os.path.expanduser(ledger_path),
+        "record": record,
     }
 
 
@@ -301,21 +302,23 @@ def revert_plan(ledger, plan_id: str, *, actor: str = "owner",
             raise ValueError("revert_conflict")
         result = ledger.restore(unit_id, actor=actor, reason=f"cleanup revert {plan_id}")
         restored.append({"unit_id": unit_id, "state": result["state"]})
+    record = {
+        "ts": utc_now(), "action": "revert", "plan_id": plan_id, "actor": actor,
+        "restored": restored,
+    }
     if write_ledger:
-        _append_ledger(ledger_path, {
-            "ts": utc_now(), "action": "revert", "plan_id": plan_id, "actor": actor,
-            "restored": restored,
-        })
+        append_ledger_record(ledger_path, record)
     return {
         "ok": True,
         "plan_id": plan_id,
         "restored": restored,
         "counts": {"restored": len(restored)},
         "ledger": os.path.expanduser(ledger_path),
+        "record": record,
     }
 
 
-def _append_ledger(path: str, row: dict[str, Any]) -> None:
+def append_ledger_record(path: str, row: dict[str, Any]) -> None:
     target = os.path.expanduser(path)
     os.makedirs(os.path.dirname(target), exist_ok=True)
     with open(target, "a", encoding="utf-8") as handle:

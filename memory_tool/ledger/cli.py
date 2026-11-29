@@ -765,7 +765,7 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
 
 
 def _cmd_cleanup(args: argparse.Namespace) -> int:
-    from .cleanup import apply_plan, build_plan, revert_plan
+    from .cleanup import append_ledger_record, apply_plan, build_plan, revert_plan
 
     sub = getattr(args, "cleanup_action", None)
     if sub == "plan":
@@ -802,13 +802,19 @@ def _cmd_cleanup(args: argparse.Namespace) -> int:
             plan = plan["data"]
         with _session(args, write=True, dry_run=dry) as (ledger, context):
             result = apply_plan(ledger, plan, actor=args.actor,
-                                ledger_path=args.ledger, write_ledger=not dry)
+                                ledger_path=args.ledger, write_ledger=False)
+        # The ledger row is written only after the transaction committed: a row for
+        # a rolled-back apply would be a false audit record.
+        if not dry:
+            append_ledger_record(args.ledger, result["record"])
         text = f"applied {result['counts']['applied']} action(s) from {result['plan_id']}"
         return _ok(args, "mem cleanup apply", result, context, text)
     if sub == "revert":
         with _session(args, write=True, dry_run=dry) as (ledger, context):
             result = revert_plan(ledger, args.plan_id, actor=args.actor,
-                                 ledger_path=args.ledger, write_ledger=not dry)
+                                 ledger_path=args.ledger, write_ledger=False)
+        if not dry:
+            append_ledger_record(args.ledger, result["record"])
         text = f"reverted {result['counts']['restored']} unit(s) from {result['plan_id']}"
         return _ok(args, "mem cleanup revert", result, context, text)
     raise ValueError("unknown_cleanup_action")

@@ -223,7 +223,7 @@ This document records the current, implemented state of `los-memory`.
   validates every unit's revision/digest, then archives and appends a row to
   `~/.dsh/memory-inject/cleanup-ledger.jsonl` (`plan_id`, expected/actual). `revert --plan-id`
   verifies the unit is still archived and unchanged, then restores it. `--dry-run` rolls back and
-  writes no ledger row. Live 11k plan: 3 s, `actions=0`, `review=2`. 11 tests:
+  writes no ledger row. Live 11k plan: 3 s, `actions=0`, `review=2`. 12 tests:
   `tests/unit/test_ledger_cleanup.py`.
 - **Still open**: the desktop-profile memory surface, a write path for clients that still use
   Nowledge, and the B2–B6 gaps (semantic recall, the LLM summary generator, read switch).
