@@ -213,7 +213,9 @@ This document records the current, implemented state of `los-memory`.
   gate**. The selection spike's 0.746 / 0.90 was embedding-only on a 2k snapshot and does not
   transfer. A 21-case hand-written paraphrase probe set (validated: lexical top-20 miss, expected
   active) is worse still: hybrid paraphrase recall@5 **0.190**, MRR 0.095, best@20 0.381, so the
-  earlier 5-case 0.40 was optimistic. B2 stays red; B6 cannot start. `scripts/eval_hybrid_b2.py` is the three-state
+  earlier 5-case 0.40 was optimistic. A larger e5-base model (278 MB, 768-dim) is worse still
+  (0.048 / 0.053 / 0.190), so the blocker is retrieval shape, not parameter count. B2 stays red;
+  B6 cannot start. `scripts/eval_hybrid_b2.py` is the three-state
   instrument; report: `docs/reports/2026-11-29-b2-step2-hybrid.md`.
 - **Cleanup planner loop (B5, 2026-11-29)**: `mem cleanup plan` emits a read-only,
   content-addressed plan (`plan_id = sha256(recipe, inputs, actions)`); executable actions are
