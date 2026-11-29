@@ -205,7 +205,7 @@ This document records the current, implemented state of `los-memory`.
   There is no signature: the key detects drift, not authorship. 21 tests:
   `tests/unit/test_ledger_handoff.py`.
 - **Still open**: the desktop-profile memory surface, a write path for clients that still use
-  Nowledge, and the B2–B6 gaps (semantic recall, summarization/handoff, read switch).
+  Nowledge, and the B2–B6 gaps (semantic recall, the LLM summary generator, read switch).
 
 ## Memory hygiene (added 2026-11-03)
 

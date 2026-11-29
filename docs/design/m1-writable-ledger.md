@@ -252,7 +252,7 @@ invalidates_on}`。
   `global_facts` / `recent_project` 为 0（`sections` 如实显示）。按节保底是 recipe 的演进项，
   不是当前行为——不要把它读成"这些轨没有内容"。
 - **诚实边界**：账本没有 principal/私密列，`principal` 进键但**不能**过滤行，构建结果**始终**含
-  `degraded: ["principal_not_enforced"]`（可能还有别的降级）；未做 LLM 总结与 handoff 结构。
+  `degraded: ["principal_not_enforced"]`（可能还有别的降级）；LLM 总结生成器未做；handoff 见 §11。
 
 测试：`tests/unit/test_ledger_bundle.py`（21 例：预算不超/只计渲染、跨项目隔离、空白 project 拒绝、
 分支过滤、最新 40、逐条可回查、确定性、check 的 valid/changed/retired/missing/新条目/新冲突失效、
