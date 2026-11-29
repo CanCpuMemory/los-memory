@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Protocol, runtime_checkable
 
 from .errors import SemanticUnavailable
@@ -115,7 +116,15 @@ def load_onnx_encoder(model_dir: str, *, model_file: str = "model_quantized.onnx
         raise SemanticUnavailable("deps_missing", f"onnxruntime/tokenizers 不可用：{exc}") from exc
 
     tokenizer = Tokenizer.from_file(str(tok_path))
-    tokenizer.enable_truncation(max_length=512)
+    # The selection spike measured at 256 tokens; 512 was never the measured
+    # configuration (and 2k@512 lowered MRR@10 from 0.746 to 0.65). Default to the
+    # measured value and make the deviation explicit.
+    max_tokens = int(os.environ.get("LOS_MEMORY_SEMANTIC_MAX_TOKENS", "256"))
+    tokenizer.enable_truncation(max_length=max_tokens)
+    # Padding is mandatory for a batch: without it `encode_batch` returns ragged
+    # id lists and onnxruntime refuses to build the tensor (measured 2026-11-29 on
+    # 11k records). The mask keeps pad tokens out of the mean pool.
+    tokenizer.enable_padding(pad_id=0, pad_token="[PAD]")
     session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     input_names = {item.name for item in session.get_inputs()}
 
@@ -124,39 +133,37 @@ def load_onnx_encoder(model_dir: str, *, model_file: str = "model_quantized.onnx
         dim = 384  # multilingual-e5-small 的隐藏维度；由自检与实际输出长度双确认
 
         def _run(self, texts: list[str]) -> list[list[float]]:
+            import numpy as np  # noqa: PLC0415 —— 与 onnxruntime 同为可选依赖
+
             batch = tokenizer.encode_batch(texts)
-            feeds: dict[str, object] = {}
-            if "input_ids" in input_names:
-                feeds["input_ids"] = [enc.ids for enc in batch]
+            ids = np.array([enc.ids for enc in batch], dtype=np.int64)
+            mask = np.array([enc.attention_mask for enc in batch], dtype=np.int64)
+            feeds: dict[str, object] = {"input_ids": ids}
             if "attention_mask" in input_names:
-                feeds["attention_mask"] = [enc.attention_mask for enc in batch]
+                feeds["attention_mask"] = mask
             if "token_type_ids" in input_names:
-                feeds["token_type_ids"] = [enc.type_ids for enc in batch]
-            hidden = session.run(None, feeds)[0]
-            # mean pooling over tokens（e5 的官方用法）
-            pooled: list[list[float]] = []
-            for row, enc in zip(hidden, batch):
-                mask = enc.attention_mask
-                dim = len(row[0])
-                acc = [0.0] * dim
-                count = 0
-                for token_vec, flag in zip(row, mask):
-                    if not flag:
-                        continue
-                    count += 1
-                    for i in range(dim):
-                        acc[i] += float(token_vec[i])
-                if count:
-                    acc = [value / count for value in acc]
-                pooled.append(normalize(acc))
-            self.dim = len(pooled[0]) if pooled else self.dim
-            return pooled
+                feeds["token_type_ids"] = np.zeros_like(ids)
+            hidden = session.run(None, feeds)[0]          # [B, T, H]
+            # Mean pooling over tokens (e5's official usage). Pure-Python pooling
+            # is ~three orders of magnitude slower on 11k records — this is the
+            # same code path the model-selection spike used.
+            weights = mask[..., None].astype(np.float32)
+            pooled = (hidden * weights).sum(axis=1) / np.clip(weights.sum(axis=1), 1e-6, None)
+            norms = np.linalg.norm(pooled, axis=1, keepdims=True)
+            pooled = pooled / np.clip(norms, 1e-9, None)
+            self.dim = int(pooled.shape[1]) if len(pooled) else self.dim
+            return pooled.tolist()
 
         def encode_query(self, query: str) -> list[float]:
             return self._run([f"{QUERY_PREFIX}{query}"])[0]
 
         def encode_passages(self, texts: list[str]) -> list[list[float]]:
-            return self._run(texts) if texts else []
+            # One giant batch would pad every record to the longest text and blow
+            # up memory; 32 is the batch size the spike measured with.
+            out: list[list[float]] = []
+            for start in range(0, len(texts), 32):
+                out.extend(self._run(texts[start:start + 32]))
+            return out
 
     encoder = _OnnxEncoder()
     # 自检：空文本也要能编码，且维度稳定 —— 否则索引里的维度会悄悄变

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -95,6 +96,7 @@ def main() -> int:
     try:
         try:
             index = VectorIndex.build(args.out, conn=conn, encoder=encoder, space=args.space,
+                                      max_tokens=int(os.environ.get("LOS_MEMORY_SEMANTIC_MAX_TOKENS", "256")),
                                       model_sha256=model_sha)
         except SemanticUnavailable as exc:
             print(f"构建失败（可判）：{exc.reason} — {exc.detail}", file=sys.stderr)

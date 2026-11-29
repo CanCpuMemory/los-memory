@@ -204,6 +204,15 @@ This document records the current, implemented state of `los-memory`.
   reference, and re-renders. Text output is markdown; `--check` accepts JSON or the CLI envelope.
   There is no signature: the key detects drift, not authorship. 21 tests:
   `tests/unit/test_ledger_handoff.py`.
+- **B2 hybrid retrieval measured at production scale — gate red (2026-11-29)**: the ONNX encoder
+  had four production defects (no tokenizer padding → ragged batch tensors; pure-Python pooling
+  unusable at 11k; one giant batch; `generation` omitted the truncation), all fixed with
+  regression tests. On the live 11,116-active snapshot the hybrid path lifts semantic recall@5
+  from 0.60 to 0.70 (paraphrase 0.00→0.40, Chinese short 0.80→1.00) with literal recall 0.90→1.00
+  and a byte-identical lexical prefix, **but MRR@10 0.679 and best@20 0.75 miss the 0.70 / 0.85
+  gate**. The selection spike's 0.746 / 0.90 was embedding-only on a 2k snapshot and does not
+  transfer. B2 stays red; B6 cannot start. `scripts/eval_hybrid_b2.py` is the three-state
+  instrument; report: `docs/reports/2026-11-29-b2-step2-hybrid.md`.
 - **Still open**: the desktop-profile memory surface, a write path for clients that still use
   Nowledge, and the B2–B6 gaps (semantic recall, the LLM summary generator, read switch).
 

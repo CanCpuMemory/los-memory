@@ -61,10 +61,15 @@ CREATE TABLE IF NOT EXISTS vectors (
 
 
 def compute_generation(*, model: str, model_sha256: str, dim: int, text_mode: str,
-                       entries: Iterable[tuple[str, str]]) -> str:
-    """内容寻址的 generation：模型 + 维度 + 切分规则 + (source_id, digest) 集合。"""
+                       entries: Iterable[tuple[str, str]], max_tokens: int = 0) -> str:
+    """内容寻址的 generation：模型 + 维度 + 切分/截断规则 + (source_id, digest) 集合。
+
+    ``max_tokens`` is part of the identity: changing the tokenizer truncation changes
+    every vector, so an index built at 256 must not share a generation with one built
+    at 512 (measured 2026-11-29: they did, and the two files were indistinguishable).
+    """
     digest = hashlib.sha256()
-    digest.update(f"{SCHEMA_VERSION}|{model}|{model_sha256}|{dim}|{text_mode}".encode())
+    digest.update(f"{SCHEMA_VERSION}|{model}|{model_sha256}|{dim}|{text_mode}|{max_tokens}".encode())
     for source_id, record_digest in sorted(entries):
         digest.update(f"\n{source_id}:{record_digest}".encode())
     return digest.hexdigest()
@@ -92,7 +97,7 @@ class VectorIndex:
     @classmethod
     def build(cls, path: str, *, conn: sqlite3.Connection, encoder, space: str = "default",
               model_sha256: str = "", text_mode: str = "title_repeat_1200",
-              built_at: str | None = None) -> "VectorIndex":
+              built_at: str | None = None, max_tokens: int = 0) -> "VectorIndex":
         """从 shadow 库的 active 记录建索引（**构建期**就要排除已删/撤回）。"""
         rows = conn.execute(
             "SELECT source_id, digest, snapshot FROM records WHERE space=? AND active=1",
@@ -117,7 +122,7 @@ class VectorIndex:
 
         generation = compute_generation(
             model=encoder.name, model_sha256=model_sha256, dim=dim,
-            text_mode=text_mode, entries=entries,
+            text_mode=text_mode, entries=entries, max_tokens=max_tokens,
         )
         manifest = {
             "schema_version": SCHEMA_VERSION,
@@ -126,6 +131,7 @@ class VectorIndex:
             "model_sha256": model_sha256,
             "dim": dim,
             "text_mode": text_mode,
+            "max_tokens": max_tokens,
             "space": space,
             "record_count": len(rows),
             "built_at": built_at or "",
