@@ -181,8 +181,19 @@ This document records the current, implemented state of `los-memory`.
   `is already registered` in the current boot, web host `healthy after ~21 s`. Cold backup with
   rollback steps: `~/.dsh/backups/p5-uninstall-20261129T193742/`. **Limit**: the per-session tool
   list was not captured (no tool-inventory RPC); the evidence is plugin-tree + route + log.
+- **Bounded working-context bundle (B4 read surface, 2026-11-29)**: `mem bundle` assembles
+  in-scope active units under a token budget (default 2,000, hard cap 6,000; charged for the
+  emitted line, not the body) with `unit_id/revision/revision_id/digest` and an `expand` handle
+  per entry; `memory/user` are global, `key` is project+branch filtered, `project` takes the 40
+  most recent, `daily` is count-only, and open conflicts contribute ids but never their proposed
+  text. `mem bundle --check FILE` rebuilds the same bundle and classifies each saved source as
+  `ok/changed/retired/missing`, comparing a `generation_key` over the recipe, scope, principal,
+  task, source revisions, project-map digest and a canonical change cursor (exit 0 valid / 1
+  stale / 2 cannot judge). The key records `principal` but the ledger has no privacy column yet,
+  so the payload always reports `degraded: ["principal_not_enforced"]`. 21 tests:
+  `tests/unit/test_ledger_bundle.py`.
 - **Still open**: the desktop-profile memory surface, a write path for clients that still use
-  Nowledge, and the B2–B6 gaps (semantic recall, summarization, read switch).
+  Nowledge, and the B2–B6 gaps (semantic recall, summarization/handoff, read switch).
 
 ## Memory hygiene (added 2026-11-03)
 

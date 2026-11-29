@@ -48,6 +48,7 @@ units_fts(trigram) / cjk_bigrams(term, unit_id)              -- 派生，可重�
 | `mem expand` | `--id`（unit + 全部 revisions + events） |
 | `mem search` | `<query> --track --project --limit --include-archived --rebuild-index` |
 | `mem import-evolve` | `--root ~/.dsh/memories --only <tracks> --project-map <json> --project-map-from-registry [<path>] --samples N [--dry-run]` |
+| `mem bundle` | `--cwd --branch --project --task --principal --max-tokens [--check FILE] [--no-alias-map]`（B4，§10） |
 | `mem snapshot` | `--cwd --branch --project --date --max-entries --max-chars --full-threshold-entries --full-threshold-chars --summary-chars --json`（§2.1） |
 | `mem init` / `mem status` | `--db`；`status` 另报 `project_slug_assigned/unassigned`（§2.2） |
 
@@ -140,7 +141,7 @@ python3 -m memory_tool mem import-evolve --root ~/.dsh/memories --db <临时库>
 
 ## 6. 测试
 
-`tests/unit/test_ledger_{store,import,cli,snapshot,export,lifecycle}.py`：**106 条**（`lifecycle` 20 条见 §9；`export` 9 条是回退面），`python3 -m pytest tests/unit/test_ledger_store.py tests/unit/test_ledger_import.py tests/unit/test_ledger_cli.py tests/unit/test_ledger_snapshot.py tests/unit/test_ledger_export.py tests/unit/test_ledger_lifecycle.py -q`。
+`tests/unit/test_ledger_{store,import,cli,snapshot,export,lifecycle}.py`：**106 条**（`lifecycle` 20 条见 §9；`export` 9 条是回退面），`python3 -m pytest tests/unit/test_ledger_store.py tests/unit/test_ledger_import.py tests/unit/test_ledger_cli.py tests/unit/test_ledger_snapshot.py tests/unit/test_ledger_export.py tests/unit/test_ledger_lifecycle.py tests/unit/test_ledger_bundle.py -q`。
 
 **已修的缺陷（2026-11-13 真库联调发现）**：`_render_track` 的预算按**正文**长度计费，而 `summary` 模式只发摘要 ⇒ 340 条摘要（32.7k 字符）被判超 200k 预算、`truncated=130`；注入侧不看 `truncated` 就等于**静默丢条**。修法 = 按实际发射字符计费（`full` 分支才按正文）。回归 `test_budget_is_charged_for_what_is_emitted_not_the_body` / `test_truncation_follows_the_title_budget` / `test_full_mode_budget_still_charges_the_body`：把旧实现放回去前两条必红，把 `full` 分支改成按摘要计第三条必红（两种变异均已实测）。
 负向控制（每条都验证"守卫坏掉就会红"）：同 slot 第二个 add 必须把旧条 deprecated 且 `same_slot_multi_active==0`；**同名 slot 换 project 不得被弃**；重复 add 幂等且 revisions 不增；supersede 链只剩一个 active；archive 后 list 不含而 expand 可读；replace 打在 archived 上被拒；空 content ⇒ exit 2；库缺失 ⇒ exit 2 且**不创建文件**；dry-run 前后 events/revisions 不变且缺失库不被创建；events 历史行逐字节不变；`§` 行内不切（并断言 naive split 会切）；导入第二遍 created=0；`[supersedes:]` 落成真边；改文变修订不变单元；symlink 别名只导一次；TODOS 计数且零导入；`--only` 生效；语料根缺失 ⇒ exit 2；`mem` 不落 profile 库（重定向 HOME 验）。
@@ -211,3 +212,43 @@ degraded=[]
 测试：`tests/unit/test_ledger_lifecycle.py`（20 例）。负向控制覆盖：跨 scope、非 active、开放冲突、
 敏感正文、重复正文、二次 split、成员状态/修订/槽位漂移、成员集合不符、有后继 erase、缺 `--yes`、
 缺 `--evidence`、dry-run 零写入、带空格 id、以及"擦除后冲突提案不可重放"。
+
+## 10. Working-context bundle（B4，2026-11-29）
+
+`mem bundle` 是 B4 的**读面**：把账本里已在作用域内的规范条目按预算组装成一份可追溯、可失效的
+上下文，不做生成式总结（那需要模型，另立一层）。
+
+**输出**（默认 JSON）：`cwd/cwd_raw/cwd_aliased_from`、`project/branch/task/principal`、
+`budget`、`sections`（preferences / project_facts / global_facts / recent_project 各自的
+count/emitted/omitted）、`entries[]`、`omitted`、`daily` 计数、`conflicts{open,ids}`、
+`degraded`、`invalidation{generation_key, sources, scope_cursor, project_map_digest,
+invalidates_on}`。
+
+- **预算计费对象 = `rendered`**：把每条渲染成 `- [unit] (track rN) summary`，按该行估 token
+  （CJK 1 token/字、其余 ceil(chars/4)，`budget.estimator` 明说不是模型 tokenizer），加 5 token
+  结构开销；正文不参与计费；单条超预算就跳过并计入 `omitted`，`used_tokens` **不超过**
+  `effective_tokens`（默认 2000，硬上限 6000，超出时 `clamped=true`）。`rendered` 是真正的
+  受预算约束产物；JSON 的 `omitted.unit_ids`（≤200）与 `conflicts.ids`（≤50）另有列表上限，
+  文档不再声称"整个 JSON 不超过预算"。
+- **可追溯**：`list_units` 现在把 `revision_id` 与 `revision/digest/content` 从**同一行**取出，
+  整个 build 在一个 SQLite 读快照里完成 ⇒ 并发 `replace` 不会出现"摘要是 r1、revision_id 指向 r2"。
+  没有 source revision 的条目**不发射**（计入 omitted + `source_unresolved` degraded）。
+- **失效键**：`generation_key = sha256(recipe, budget_tokens, cwd, project, branch, principal,
+  task, sorted(sources), project_map_digest, scope_cursor, event_cursor, open_conflict_ids,
+  daily{date,count})`。`event_cursor` 取 append-only `events` 的 `MAX(id)`，所以"只新增一条待裁决
+  提案"和"同一秒内的修改"也会失效；`daily` 让跨午夜失效。
+- **check**：`mem bundle --check FILE` 接受**标准信封**（`mem bundle > f.json` 可直接回灌）或裸 payload；
+  先校验 `entries` 与 `sources` 一一对应、每个 `revision_id` 在 `revisions` 里与 unit/revision/digest
+  一致（对不上 ⇒ exit 2 `bundle_source_corrupt`，不是 valid）；再用保存的元数据重建并比较键，
+  逐条分类 `ok/changed/retired/missing`。exit `0` 有效 / `1` stale / `2` 判不了。重建时显式
+  `alias_map=None`（cwd 已规范化）并用文件记录的 project-map 路径。
+- **作用域**：`key` 轨按 project+branch 过滤（集合相交，`main` 不匹配 `main-old`），`memory/user`
+  全局，`project` 轨用 SQL `DESC + LIMIT 40` 取**最新** 40 条；`daily` 只给计数。
+  `--project` 显式给空白 ⇒ exit 2 `project_required`（**不允许**退化成"不过滤"把别的项目 KEY 混进来）。
+- **冲突只给 id**：`conflicts.open` 是待裁决提案的计数与 id，不含正文——提案不是规范记忆。
+- **诚实边界**：账本没有 principal/私密列，`principal` 进键但**不能**过滤行，构建结果**始终**含
+  `degraded: ["principal_not_enforced"]`（可能还有别的降级）；未做 LLM 总结与 handoff 结构。
+
+测试：`tests/unit/test_ledger_bundle.py`（21 例：预算不超/只计渲染、跨项目隔离、空白 project 拒绝、
+分支过滤、最新 40、逐条可回查、确定性、check 的 valid/changed/retired/missing/新条目/新冲突失效、
+损坏 source ⇒ exit 2、空账本 valid、CLI 信封回灌、缺库 exit 2、CLI stale=1）。

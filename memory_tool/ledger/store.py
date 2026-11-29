@@ -194,6 +194,7 @@ class LedgerRow:
     origin: str
     origin_key: str | None
     revision: int
+    revision_id: str
     digest: str
     content: str
 
@@ -215,6 +216,7 @@ class LedgerRow:
             origin=row["origin"],
             origin_key=row["origin_key"],
             revision=row["revision"],
+            revision_id=row["revision_id"],
             digest=row["digest"],
             content=row["content"],
         )
@@ -245,7 +247,8 @@ def _excerpt(content: str, limit: int) -> str:
 
 
 _LATEST_REVISION_SQL = (
-    "SELECT u.*, r.revision AS revision, r.content AS content, r.digest AS digest "
+    "SELECT u.*, r.revision AS revision, r.revision_id AS revision_id, "
+    "r.content AS content, r.digest AS digest "
     "FROM units u JOIN revisions r ON r.unit_id = u.id "
     "AND r.revision = (SELECT MAX(r2.revision) FROM revisions r2 WHERE r2.unit_id = u.id) "
 )
@@ -1078,6 +1081,7 @@ class Ledger:
         day: str | None = None,
         limit: int | None = 50,
         offset: int = 0,
+        newest_first: bool = False,
     ) -> list[LedgerRow]:
         """List units with their current revision, newest last.
 
@@ -1117,7 +1121,8 @@ class Ledger:
         if day is not None:
             sql += " AND u.day=?"
             params.append(day)
-        sql += " ORDER BY u.created_at ASC, u.id ASC"
+        order = "DESC" if newest_first else "ASC"
+        sql += f" ORDER BY u.created_at {order}, u.id {order}"
         if limit is not None:
             sql += " LIMIT ? OFFSET ?"
             params.extend([max(0, limit), max(0, offset)])

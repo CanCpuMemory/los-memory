@@ -218,6 +218,30 @@ def _register_actions(actions: Any) -> None:
     snapshot.add_argument("--json", action="store_true", help="Emit JSON (the default)")
     _add_common_arguments(snapshot)
 
+    bundle = actions.add_parser(
+        "bundle",
+        help="Bounded working-context bundle with per-item provenance and an invalidation key",
+    )
+    bundle.add_argument("--cwd", default=os.getcwd())
+    bundle.add_argument("--branch", help="Branch scope (default: git HEAD of --cwd)")
+    bundle.add_argument("--project", help="Project directory hash (default: sha1(cwd)[:12])")
+    bundle.add_argument("--task", help="Task label; part of the invalidation key, not a filter")
+    bundle.add_argument("--principal", default="owner", help="Principal recorded in the key")
+    bundle.add_argument("--max-tokens", type=int, default=2000)
+    bundle.add_argument("--check", metavar="FILE",
+                        help="Validate a saved bundle ('-' = stdin) instead of building one")
+    bundle.add_argument(
+        "--alias-map", default=DEFAULT_ALIAS_MAP,
+        help="cwd alias table used before hashing the project",
+    )
+    bundle.add_argument("--no-alias-map", action="store_true")
+    bundle.add_argument(
+        "--project-map-from-registry", nargs="?", const=DEFAULT_REGISTRY,
+        default=argparse.SUPPRESS,
+        help="Registry whose digest participates in the invalidation key",
+    )
+    _add_common_arguments(bundle)
+
     exporter = actions.add_parser(
         "export-evolve",
         help="Reverse export: write ledger units back into an evolve markdown corpus "
@@ -310,6 +334,8 @@ def run(args: argparse.Namespace) -> int:
             return _cmd_status(args)
         if action == "snapshot":
             return _cmd_snapshot(args)
+        if action == "bundle":
+            return _cmd_bundle(args)
         if action == "conflicts":
             return _cmd_conflicts(args)
         if action == "resolve":
@@ -656,6 +682,63 @@ def _cmd_snapshot(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_bundle(args: argparse.Namespace) -> int:
+    from .bundle import BundleOptions, build_bundle, check_bundle
+
+    if getattr(args, "check", None):
+        path = str(args.check)
+        try:
+            if path == "-":
+                raw = sys.stdin.read()
+            else:
+                with open(os.path.expanduser(path), encoding="utf-8") as fh:
+                    raw = fh.read()
+        except OSError as exc:
+            raise LedgerUnavailableError(
+                "bundle_unreadable", path=path, hint=str(exc))
+        try:
+            previous = json.loads(raw)
+        except json.JSONDecodeError:
+            raise ValueError("bundle_not_json")
+        # `mem bundle > f.json` writes the standard envelope; accept both the
+        # envelope and the bare payload so the command can check its own output.
+        if (isinstance(previous, dict) and previous.get("command") == "mem bundle"
+                and isinstance(previous.get("data"), dict)):
+            previous = previous["data"]
+        with _session(args, write=False) as (ledger, context):
+            result = check_bundle(ledger, previous)
+        code = EXIT_OK if result["valid"] else EXIT_REFUSED
+        counts = result["counts"]
+        text = (f"bundle {'valid' if result['valid'] else 'stale'}: "
+                f"ok={counts.get('ok', 0)} changed={counts.get('changed', 0)} "
+                f"retired={counts.get('retired', 0)} missing={counts.get('missing', 0)} "
+                f"reasons={','.join(result['reasons']) or '-'}")
+        return _ok(args, "mem bundle", result, context, text, exit_code=code)
+
+    kwargs: dict[str, Any] = {}
+    registry = getattr(args, "project_map_from_registry", None)
+    if registry:
+        kwargs["project_map_path"] = registry
+    options = BundleOptions(
+        cwd=args.cwd,
+        branch=args.branch,
+        project=args.project,
+        task=args.task,
+        principal=args.principal,
+        max_tokens=args.max_tokens,
+        alias_map=None if getattr(args, "no_alias_map", False) else args.alias_map,
+        **kwargs,
+    )
+    with _session(args, write=False) as (ledger, context):
+        payload = build_bundle(ledger, options)
+    budget = payload["budget"]
+    text = (f"bundle: project={payload['project']} branch={payload['branch']} "
+            f"tokens={budget['used_tokens']}/{budget['effective_tokens']} "
+            f"entries={len(payload['entries'])} omitted={payload['omitted']['count']} "
+            f"key={payload['invalidation']['generation_key'][:19]}…")
+    return _ok(args, "mem bundle", payload, context, text)
+
+
 def _resolve_project_slugs(
     args: argparse.Namespace, explicit_map: dict[str, str] | None
 ) -> tuple[dict[str, str], dict[str, Any]]:
@@ -876,11 +959,13 @@ def _ok(
     data: dict[str, Any],
     context: dict[str, Any],
     text: str,
+    *,
+    exit_code: int = EXIT_OK,
 ) -> int:
-    """Emit a success payload and return exit code ``0``."""
+    """Emit a success payload and return ``exit_code`` (0 unless a verdict says otherwise)."""
     if getattr(args, "mem_format", "json") == "text":
         print(text)
-        return EXIT_OK
+        return exit_code
     payload = {
         "ok": True,
         "command": command,
@@ -890,7 +975,7 @@ def _ok(
         "data": data,
     }
     print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
-    return EXIT_OK
+    return exit_code
 
 
 def _fail(
