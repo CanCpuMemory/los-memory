@@ -50,6 +50,7 @@ units_fts(trigram) / cjk_bigrams(term, unit_id)              -- 派生，可重�
 | `mem import-evolve` | `--root ~/.dsh/memories --only <tracks> --project-map <json> --project-map-from-registry [<path>] --samples N [--dry-run]` |
 | `mem bundle` | `--cwd --branch --project --task --principal --max-tokens [--check FILE] [--no-alias-map]`（B4，§10） |
 | `mem handoff` | `--from-file FILE [--check FILE]`（B4，§11；文件/`-` 均为 JSON） |
+| `mem cleanup` | `plan [--project --max-candidates --near-dup-threshold --no-review]` / `apply --plan FILE --yes` / `revert --plan-id ID --yes`（B5，§12） |
 | `mem snapshot` | `--cwd --branch --project --date --max-entries --max-chars --full-threshold-entries --full-threshold-chars --summary-chars --json`（§2.1） |
 | `mem init` / `mem status` | `--db`；`status` 另报 `project_slug_assigned/unassigned`（§2.2） |
 
@@ -142,7 +143,7 @@ python3 -m memory_tool mem import-evolve --root ~/.dsh/memories --db <临时库>
 
 ## 6. 测试
 
-`tests/unit/test_ledger_{store,import,cli,snapshot,export,lifecycle,bundle,handoff}.py`：**148 条**（`lifecycle` 20 条见 §9；`bundle` 21 条见 §10；`handoff` 21 条见 §11；`export` 9 条是回退面），`python3 -m pytest tests/unit/test_ledger_store.py tests/unit/test_ledger_import.py tests/unit/test_ledger_cli.py tests/unit/test_ledger_snapshot.py tests/unit/test_ledger_export.py tests/unit/test_ledger_lifecycle.py tests/unit/test_ledger_bundle.py tests/unit/test_ledger_handoff.py -q`。
+`tests/unit/test_ledger_{store,import,cli,snapshot,export,lifecycle,bundle,handoff}.py`：**159 条**（`lifecycle` 20 条见 §9；`bundle` 21 条见 §10；`handoff` 21 条见 §11；`cleanup` 11 条见 §12；`export` 9 条是回退面），`python3 -m pytest tests/unit/test_ledger_store.py tests/unit/test_ledger_import.py tests/unit/test_ledger_cli.py tests/unit/test_ledger_snapshot.py tests/unit/test_ledger_export.py tests/unit/test_ledger_lifecycle.py tests/unit/test_ledger_bundle.py tests/unit/test_ledger_handoff.py tests/unit/test_ledger_cleanup.py -q`。
 
 **已修的缺陷（2026-11-13 真库联调发现）**：`_render_track` 的预算按**正文**长度计费，而 `summary` 模式只发摘要 ⇒ 340 条摘要（32.7k 字符）被判超 200k 预算、`truncated=130`；注入侧不看 `truncated` 就等于**静默丢条**。修法 = 按实际发射字符计费（`full` 分支才按正文）。回归 `test_budget_is_charged_for_what_is_emitted_not_the_body` / `test_truncation_follows_the_title_budget` / `test_full_mode_budget_still_charges_the_body`：把旧实现放回去前两条必红，把 `full` 分支改成按摘要计第三条必红（两种变异均已实测）。
 负向控制（每条都验证"守卫坏掉就会红"）：同 slot 第二个 add 必须把旧条 deprecated 且 `same_slot_multi_active==0`；**同名 slot 换 project 不得被弃**；重复 add 幂等且 revisions 不增；supersede 链只剩一个 active；archive 后 list 不含而 expand 可读；replace 打在 archived 上被拒；空 content ⇒ exit 2；库缺失 ⇒ exit 2 且**不创建文件**；dry-run 前后 events/revisions 不变且缺失库不被创建；events 历史行逐字节不变；`§` 行内不切（并断言 naive split 会切）；导入第二遍 created=0；`[supersedes:]` 落成真边；改文变修订不变单元；symlink 别名只导一次；TODOS 计数且零导入；`--only` 生效；语料根缺失 ⇒ exit 2；`mem` 不落 profile 库（重定向 HOME 验）。
@@ -287,3 +288,35 @@ invalidates_on}`。
 测试：`tests/unit/test_ledger_handoff.py`（21 例：verified/无证据/缺失/退役、check 的 changed/retired/
 missing、改 claim status、借别的 unit 的 revision_id、代码 revision 的 ok/missing/unverified、
 缺失→可解析的 stale、信封回灌、markdown 不是 check 输入、goal 被改、CLI 参数二选一）。
+
+## 12. 清理计划器：plan / apply / revert（B5，2026-11-29）
+
+`memory-hygiene-and-consolidation.md` §8.3 要求"预览与执行是同一次点击的两个阶段、执行回显
+`plan_id`、台账可审计"。账本侧的实现是：
+
+| 命令 | 行为 | 写入 |
+| --- | --- | --- |
+| `mem cleanup plan` | 扫 active 单元，产出**只读**计划：可执行动作 + 仅供复核的近似重复 | 无 |
+| `mem cleanup apply --plan FILE --yes` | 用计划里的 inputs **重建**计划并比对 `plan_id`；逐条校验 revision/digest/state；全部通过才 archive | 账本 + `cleanup-ledger.jsonl` |
+| `mem cleanup revert --plan-id ID --yes` | 读台账里该 plan 的**最后一次 apply**，校验仍是 archived 且 revision/digest 未变，再 restore | 账本 + 台账一行 `revert` |
+
+- **可执行动作只有可逆的 archive**：`exact_duplicate`（同 track+scope+canonical digest 的重复，
+  保留最新一条）与 `slot_multi_active`（同 scope+slot 多于一条 active）。近似重复（5-gram
+  Jaccard ≥ 阈值）只进 `review`，`handling` 明写 `review_only`——merge/split 仍是显式所有者动作。
+- **plan_id 是内容寻址**：`sha256(recipe, inputs, actions)`。apply 用计划里的 inputs 重建，
+  动作集合一变（目标被改、重复消失/新增）就 `plan_stale` 并**在第一次写之前**拒绝；
+  无关单元的新增不改变动作集合，计划不会因此失效。
+- **scope**：给 `--project` 时只收窄 key/project 轨；`memory/user` 是全局轨。近似重复扫描按
+  track+scope 分桶、每桶只看最近 60 条（`near_dup_window` 明示），避免 O(n²) 失控。
+- **台账**：`~/.dsh/memory-inject/cleanup-ledger.jsonl`，一行一次 apply/revert，含
+  `plan_id` / `actor` / `inputs` / `applied[{unit_id,code,expected,actual}]` / `restored`。
+- **dry-run**：`apply --dry-run` 在事务内执行并回滚，且**不写台账**；revert 同理。
+- **未做**：merge 候选聚类（近重复只复核）、erase 的跨投影对账、把审核结论接回 `hygiene_verify`
+  的抽样面。它们不阻塞当前可逆闭环。
+
+现网实测（2026-11-29，11,116 active）：`plan` 用时 ~3 s，`actions=0`、`review=2`
+（账本没有精确重复/槽位冲突；两条近重复只提名）。
+
+测试：`tests/unit/test_ledger_cleanup.py`（11 例：plan 内容寻址、无关写入不失效、apply 归档+台账、
+stale 计划零写入、revert 恢复、revert 冲突、近重复只复核、project 隔离、缺 `--yes` exit 2、
+CLI plan→apply→revert 闭环、restore 拒绝非 archived）。

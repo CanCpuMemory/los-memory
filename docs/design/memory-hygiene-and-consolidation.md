@@ -3,8 +3,8 @@
 状态：**设计稿 + P0 尺子（`scripts/hygiene_scan.py`）+ P1a 计划器（`scripts/hygiene_cleanup.py`）已实现**。
 写者桥接（P1b）、节律作业（P2）、拓扑层（P3）**未实现**，本文件说明它们各自要满足什么判据。
 **2026-11-29 增补**：§5 的存储层动作 `merge` / `split` / `erase` 已在账本落地
-（`los-memory mem merge|split|erase`，20 例测试，含 erase 回执与三类拒绝）；**尚未接**的是
-计划器的 `plan_id` 绑定、merge 候选聚类与跨投影对账。
+（`los-memory mem merge|split|erase`，20 例测试，含 erase 回执与三类拒绝）；**计划器的 `plan_id` 闭环已接**（`mem cleanup plan|apply|revert`，11 例）；
+**尚未接**的是 merge 候选聚类（近重复仍只复核）与 erase 的跨投影对账。
 
 依据：2026-11-03 对现网语料的只读实测（[基线报告](../reports/2026-11-03-memory-hygiene-baseline.md)）、
 [空间轴保留策略](retention-policy.md)、[替代批次 B5 语义清理](nowledge-replacement-batches.md) §5、

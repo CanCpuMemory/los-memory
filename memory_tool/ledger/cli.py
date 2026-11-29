@@ -285,6 +285,32 @@ def _register_actions(actions: Any) -> None:
     )
     _add_common_arguments(conflicts)
 
+    cleanup = actions.add_parser(
+        "cleanup",
+        help="Plan/apply/revert a reversible cleanup plan (archive exact duplicates)",
+    )
+    cleanup_actions = cleanup.add_subparsers(dest="cleanup_action", required=True)
+    cleanup_plan = cleanup_actions.add_parser("plan", help="Build a read-only plan")
+    cleanup_plan.add_argument("--project", help="Narrow project-scoped tracks to this hash")
+    cleanup_plan.add_argument("--max-candidates", type=int, default=20)
+    cleanup_plan.add_argument("--near-dup-threshold", type=float, default=0.8)
+    cleanup_plan.add_argument("--no-review", action="store_true",
+                              help="Skip near-duplicate review items")
+    _add_common_arguments(cleanup_plan)
+    cleanup_apply = cleanup_actions.add_parser("apply", help="Apply one saved plan")
+    cleanup_apply.add_argument("--plan", required=True, help="Plan JSON ('-' = stdin)")
+    cleanup_apply.add_argument("--yes", action="store_true",
+                               help="Explicit authorization for the write")
+    cleanup_apply.add_argument("--actor", default="owner")
+    cleanup_apply.add_argument("--ledger", default="~/.dsh/memory-inject/cleanup-ledger.jsonl")
+    _add_common_arguments(cleanup_apply)
+    cleanup_revert = cleanup_actions.add_parser("revert", help="Revert the last apply of a plan")
+    cleanup_revert.add_argument("--plan-id", required=True)
+    cleanup_revert.add_argument("--yes", action="store_true")
+    cleanup_revert.add_argument("--actor", default="owner")
+    cleanup_revert.add_argument("--ledger", default="~/.dsh/memory-inject/cleanup-ledger.jsonl")
+    _add_common_arguments(cleanup_revert)
+
     resolve = actions.add_parser(
         "resolve", help="Adjudicate one escalated conflict (replace / drop / keep_both)"
     )
@@ -348,6 +374,8 @@ def run(args: argparse.Namespace) -> int:
             return _cmd_bundle(args)
         if action == "handoff":
             return _cmd_handoff(args)
+        if action == "cleanup":
+            return _cmd_cleanup(args)
         if action == "conflicts":
             return _cmd_conflicts(args)
         if action == "resolve":
@@ -734,6 +762,56 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
         code = EXIT_OK if result["valid"] else EXIT_REFUSED
         return _ok(args, "mem handoff", result, context, text, exit_code=code)
     return _ok(args, "mem handoff", result, context, result["rendered"])
+
+
+def _cmd_cleanup(args: argparse.Namespace) -> int:
+    from .cleanup import apply_plan, build_plan, revert_plan
+
+    sub = getattr(args, "cleanup_action", None)
+    if sub == "plan":
+        with _session(args, write=False) as (ledger, context):
+            plan = build_plan(
+                ledger, project=args.project, max_candidates=args.max_candidates,
+                near_dup_threshold=args.near_dup_threshold,
+                include_review=not args.no_review,
+            )
+        counts = plan["counts"]
+        text = (f"plan {plan['plan_id']} actions={counts['actions']} "
+                f"review={counts['review']} by_code={counts['by_code']}")
+        return _ok(args, "mem cleanup plan", plan, context, text)
+    if not getattr(args, "yes", False):
+        return _fail(args, ValueError("cleanup_requires_confirmation"), EXIT_UNJUDGEABLE)
+    dry = bool(getattr(args, "dry_run", False))
+    if sub == "apply":
+        source = str(args.plan)
+        try:
+            if source == "-":
+                raw = sys.stdin.read()
+            else:
+                with open(os.path.expanduser(source), encoding="utf-8") as fh:
+                    raw = fh.read()
+        except OSError as exc:
+            raise LedgerUnavailableError(
+                "cleanup_plan_unreadable", path=source, hint=str(exc)) from exc
+        try:
+            plan = json.loads(raw)
+        except json.JSONDecodeError:
+            raise ValueError("cleanup_plan_not_json") from None
+        if (isinstance(plan, dict) and plan.get("command") == "mem cleanup plan"
+                and isinstance(plan.get("data"), dict)):
+            plan = plan["data"]
+        with _session(args, write=True, dry_run=dry) as (ledger, context):
+            result = apply_plan(ledger, plan, actor=args.actor,
+                                ledger_path=args.ledger, write_ledger=not dry)
+        text = f"applied {result['counts']['applied']} action(s) from {result['plan_id']}"
+        return _ok(args, "mem cleanup apply", result, context, text)
+    if sub == "revert":
+        with _session(args, write=True, dry_run=dry) as (ledger, context):
+            result = revert_plan(ledger, args.plan_id, actor=args.actor,
+                                 ledger_path=args.ledger, write_ledger=not dry)
+        text = f"reverted {result['counts']['restored']} unit(s) from {result['plan_id']}"
+        return _ok(args, "mem cleanup revert", result, context, text)
+    raise ValueError("unknown_cleanup_action")
 
 
 def _cmd_bundle(args: argparse.Namespace) -> int:

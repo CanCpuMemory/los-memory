@@ -682,6 +682,23 @@ class Ledger:
         )
         return {"id": unit_id, "state": "archived", "changed": True, "from_state": row.state}
 
+    def restore(self, unit_id: str, *, actor: str = "cli",
+                reason: str | None = None) -> dict[str, Any]:
+        """Bring an archived unit back to ``active`` (the reversible side of archive).
+
+        Revisions are untouched; the event records the previous state and why.
+        """
+        row = self._require_unit(unit_id)
+        if row.state != "archived":
+            raise LedgerRefusedError("unit_not_archived", id=unit_id, state=row.state)
+        now = utc_now()
+        self.conn.execute(
+            "UPDATE units SET state='active', updated_at=? WHERE id=?", (now, unit_id)
+        )
+        self._event("restore", unit_id, None, actor, now,
+                    {"from_state": row.state, "reason": reason})
+        return {"id": unit_id, "state": "active", "changed": True, "from_state": row.state}
+
     # ------------------------------------------------------------- lifecycle
     #
     # B5 (`memory-hygiene-and-consolidation.md` §5): merge / split / erase are the

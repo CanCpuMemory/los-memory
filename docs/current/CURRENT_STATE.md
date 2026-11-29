@@ -215,6 +215,16 @@ This document records the current, implemented state of `los-memory`.
   active) is worse still: hybrid paraphrase recall@5 **0.190**, MRR 0.095, best@20 0.381, so the
   earlier 5-case 0.40 was optimistic. B2 stays red; B6 cannot start. `scripts/eval_hybrid_b2.py` is the three-state
   instrument; report: `docs/reports/2026-11-29-b2-step2-hybrid.md`.
+- **Cleanup planner loop (B5, 2026-11-29)**: `mem cleanup plan` emits a read-only,
+  content-addressed plan (`plan_id = sha256(recipe, inputs, actions)`); executable actions are
+  reversible `archive` of exact duplicates (same track/scope/digest) and slot multi-active groups,
+  while near duplicates (5-gram Jaccard) are `review_only`. `apply --plan FILE --yes` rebuilds the
+  plan from the saved inputs, refuses a changed action set with `plan_stale` before any write,
+  validates every unit's revision/digest, then archives and appends a row to
+  `~/.dsh/memory-inject/cleanup-ledger.jsonl` (`plan_id`, expected/actual). `revert --plan-id`
+  verifies the unit is still archived and unchanged, then restores it. `--dry-run` rolls back and
+  writes no ledger row. Live 11k plan: 3 s, `actions=0`, `review=2`. 11 tests:
+  `tests/unit/test_ledger_cleanup.py`.
 - **Still open**: the desktop-profile memory surface, a write path for clients that still use
   Nowledge, and the B2–B6 gaps (semantic recall, the LLM summary generator, read switch).
 
