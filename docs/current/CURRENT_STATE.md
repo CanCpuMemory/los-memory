@@ -211,7 +211,9 @@ This document records the current, implemented state of `los-memory`.
   from 0.60 to 0.70 (paraphrase 0.00→0.40, Chinese short 0.80→1.00) with literal recall 0.90→1.00
   and a byte-identical lexical prefix, **but MRR@10 0.679 and best@20 0.75 miss the 0.70 / 0.85
   gate**. The selection spike's 0.746 / 0.90 was embedding-only on a 2k snapshot and does not
-  transfer. B2 stays red; B6 cannot start. `scripts/eval_hybrid_b2.py` is the three-state
+  transfer. A 21-case hand-written paraphrase probe set (validated: lexical top-20 miss, expected
+  active) is worse still: hybrid paraphrase recall@5 **0.190**, MRR 0.095, best@20 0.381, so the
+  earlier 5-case 0.40 was optimistic. B2 stays red; B6 cannot start. `scripts/eval_hybrid_b2.py` is the three-state
   instrument; report: `docs/reports/2026-11-29-b2-step2-hybrid.md`.
 - **Still open**: the desktop-profile memory surface, a write path for clients that still use
   Nowledge, and the B2–B6 gaps (semantic recall, the LLM summary generator, read switch).
