@@ -52,8 +52,15 @@ def seed_key_units(ledger: Ledger, branches: list[str | None]) -> list[str]:
 
 
 def options(tmp_path: Path, **overrides) -> SnapshotOptions:
-    """Build options for a cwd that is deliberately not a git repository."""
-    base = {"cwd": str(tmp_path / "workspace"), "project": PROJECT}
+    """Build options for a cwd that is deliberately not a git repository.
+
+    ``alias_map=None`` is deliberate: the production default points at
+    ``~/.dsh/storages/path-alias-map.json``, which exists on the operator's machine
+    but not on a CI runner, so leaving the default in place made the shape tests
+    assert ``degraded == []`` only where that file happens to exist (CI red on
+    2026-11-17 for exactly this). Aliasing has its own tests below, with fixtures.
+    """
+    base = {"cwd": str(tmp_path / "workspace"), "project": PROJECT, "alias_map": None}
     base.update(overrides)
     return SnapshotOptions(**base)
 
@@ -704,5 +711,24 @@ def test_broken_alias_table_degrades_by_name_instead_of_guessing(tmp_path: Path)
         payload = build_snapshot(ledger, SnapshotOptions(cwd=str(tmp_path / "x"), alias_map=str(broken)))
         assert payload["project"] == project_hash(str(tmp_path / "x"))
         assert "alias_map_malformed" in payload["degraded"]
+    finally:
+        conn.close()
+
+
+def test_a_missing_alias_table_degrades_by_name(tmp_path: Path) -> None:
+    """The production default may not exist (a fresh machine, a CI runner): say so.
+
+    This is why ``options()`` above disables the table explicitly — the shape tests
+    must not depend on an operator file, but the degradation itself is still a
+    contract and is pinned here with a path that certainly does not exist.
+    """
+    conn, ledger = open_ledger(tmp_path / "s.sqlite3")
+    try:
+        payload = build_snapshot(
+            ledger,
+            SnapshotOptions(cwd=str(tmp_path / "x"), alias_map=str(tmp_path / "absent.json")),
+        )
+        assert payload["project"] == project_hash(str(tmp_path / "x"))
+        assert "alias_map_missing" in payload["degraded"]
     finally:
         conn.close()
