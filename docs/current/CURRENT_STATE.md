@@ -171,9 +171,18 @@ This document records the current, implemented state of `los-memory`.
   4→4), so a rollback stops the importer first, backs up the directory, and **merges** the export
   over the live corpus (`cp -a <dir>/. ~/.dsh/memories/`) — never replaces the directory, which
   would drop `TODOS*.md` and the project alias symlinks.
-- **Not done**: P5 uninstall (evolve plugin/dependency, `mem-sync-evolve`, the lifecycle probe,
-  `~/.dsh/AGENTS.md` §Memory Writes, quick-actions, parity-check), the desktop-profile memory
-  surface, and a write path for the clients that still use Nowledge.
+- **P5 uninstall is done (2026-11-29, user-authorized)**: the `dsh-memory-evolve` dependency and
+  its `cordis.patch.yml` insert row are gone; the two legacy jobs
+  (`com.echerlos.memory-lifecycle-probe`, `com.echerlos.mem-sync-evolve`) were booted out and their
+  plists/templates removed; `.scheduler` was regenerated (82 → 79 jobs, `--host` check ok);
+  `~/.dsh/AGENTS.md` §Memory Writes now describes the ledger; `dsh-memory-tools` parity defaults to
+  the frozen fixture. Verified: plugin tree 252 entries **failed=0**, no evolve row, host-tools /
+  memory-tools / inject active, `/memory-evolve/api/pending-skills` **404**, zero
+  `is already registered` in the current boot, web host `healthy after ~21 s`. Cold backup with
+  rollback steps: `~/.dsh/backups/p5-uninstall-20261129T193742/`. **Limit**: the per-session tool
+  list was not captured (no tool-inventory RPC); the evidence is plugin-tree + route + log.
+- **Still open**: the desktop-profile memory surface, a write path for clients that still use
+  Nowledge, and the B2–B6 gaps (semantic recall, summarization, read switch).
 
 ## Memory hygiene (added 2026-11-03)
 

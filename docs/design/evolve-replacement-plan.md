@@ -1,6 +1,6 @@
 # dsh-memory-evolve → los-memory 替换计划（P0–P5）
 
-状态（2026-11-29 对齐）：P0 ✅ / M1 ✅ / **P2 ✅ 已上线**（2026-11-14 起 `mode=inject`，§7.0 有实测数）/ **P3 ✅ 已接线**（`dsh-host-tools` / `dsh-memory-tools` 已启用，`memory`/`dtodo`/`skill_manage`/`de_channel_send` 由新插件提供）/ **P4 ✅ 观测窗已收口**（2026-11-14→11-28；之后无 web 会话流量）/ **P5 🟡 写入口已切、卸载未做**（cutover 2026-11-18，2026-11-29 补记；§7.13）。
+状态（2026-11-29 对齐）：P0 ✅ / M1 ✅ / **P2 ✅ 已上线**（2026-11-14 起 `mode=inject`，§7.0 有实测数）/ **P3 ✅ 已接线**（`dsh-host-tools` / `dsh-memory-tools` 已启用，`memory`/`dtodo`/`skill_manage`/`de_channel_send` 由新插件提供）/ **P4 ✅ 观测窗已收口**（2026-11-14→11-28；之后无 web 会话流量）/ **P5 ✅ 已卸载**（写入口 cutover 2026-11-18；卸载 2026-11-29，用户授权；§7.13/§7.14）。
 路线决定（2026-11-16，用户拍板）：**当前先双写 → 补完 los-memory 缺口 → 再切**；执行口径全部收在 **§7**。
 **2026-11-29 追记**：实际顺序是「先切了写入口，再补记录与回退面」。门禁在切换时是红的（§7.13），
 本文件不修饰这段历史；读 §7.6 时请以 §7.13 的相位重定为准。
@@ -96,16 +96,16 @@
 未发现其他运行时硬依赖：`dsh-feishu-outbound` 只在注释里提到 `de_channel_send`（工具名本身来自 evolve，
 卸载时必须由 `dsh-host-tools` 补齐，这是 P3 的事）。
 
-**六处的当前状态（2026-11-18，逐条可查）**
+**六处的最终状态（2026-11-29 卸载后，逐条可查）**
 
 | 面 | 状态 | 证据 |
 | --- | --- | --- |
-| launchd `memory-lifecycle-probe` | **替代品已上线并跑起来了**（两者并存作对照） | `com.echerlos.los-memory-lifecycle` 每日 08:55，首跑 pass；见 §7.11。P5 只删旧行 |
-| profile 依赖 / 配置 | 未动（原子批同批） | `package.json` 仍有 `link:…dsh-memory-evolve`；patch 第 61 行起 |
-| 插件间 `quick-actions → dtodo` | 未动（原子批后自然满足：dtodo 由 host-tools 提供） | `lib/actions.mjs:72` 仍 `tools.get('dtodo')` |
-| 规则 `AGENTS.md` §Memory Writes | 未改（D1 的 dtodo 描述改动也绑在原子批） | `~/.dsh/AGENTS.md` §Memory Writes |
-| 校验器 parity-check | 未动 | `dsh-memory-tools/scripts/parity-check.mjs` 仍从 evolve 源码重推 |
-| 下游③ Nowledge 镜像 `mem-sync-evolve` | **处置已定并写进 curation**：P5 停用、不改造 | dsfolder `.scheduler/curation.json` 的 `com.echerlos.mem-sync-evolve.note`（含回滚） |
+| launchd `memory-lifecycle-probe` | **已停用并删除**（替代品 `com.echerlos.los-memory-lifecycle` 仍在跑） | `launchctl bootout` + 删 plist/模板；§7.14 |
+| profile 依赖 / 配置 | **已移除** | `package.json` 无 `dsh-memory-evolve`；patch 无 evolve insert 行；`pnpm` remove 成功 |
+| 插件间 `quick-actions → dtodo` | **已满足**（dtodo 由 host-tools 提供，工具名不变） | 插件树 `include:dsh-host-tools` active；无需改代码 |
+| 规则 `AGENTS.md` §Memory Writes | **已改写为账本语义** | `~/.dsh/AGENTS.md` §Memory Writes（2026-11-29） |
+| 校验器 parity-check | **默认改对冻结夹具**，源码只在 `--from-source` 时读 | `dsh-memory-tools/scripts/parity-check.mjs`；§7.14 |
+| 下游③ Nowledge 镜像 `mem-sync-evolve` | **已停用并删除**（curation 条目同步移除） | registry 79 作业、`check-scheduler-registry --host` ok；§7.14 |
 
 ### 6.3 重载前必须先修的两个环境缺陷（2026-11-14 实测，否则"重载"这件事本身不可行）
 
@@ -377,3 +377,30 @@
 **仍未做**：§6.2 六处依赖（evolve 仍在 profile 依赖里、`mem-sync-evolve` 仍在推冻结语料、
 `memory-lifecycle-probe` 仍读冻结语料、AGENTS.md 仍写 evolve 语义、quick-actions 与 parity-check 未切）；
 desktop profile 无记忆面；`Nowledge` 侧 10 条待审（最近 11-30 过期）。
+
+### 7.14 P5 卸载执行记录（2026-11-29，用户授权）
+
+**前置**：`dsh-memory-evolve` 自 2026-11-18 起已是 `disabled: true`，写入口与注入面都已不在它上面；
+本节只撤掉残留的依赖、配置与两个旧作业。冷备在
+`~/.dsh/backups/p5-uninstall-20261129T193742/`（语料 tar 5.0 MB + profile 三件 + 两个 plist +
+registry/curation 快照 + README 回滚步骤）。
+
+| # | 动作 | 证据 |
+| --- | --- | --- |
+| 1 | 停用并删除 `com.echerlos.memory-lifecycle-probe`、`com.echerlos.mem-sync-evolve`（LaunchAgents + dsfolder deploy 模板） | `launchctl list` 两者消失；`ls ~/Library/LaunchAgents` 无残留 |
+| 2 | 重新生成 `.scheduler/registry.json`，删除 curation 中两条旧条目 | 82 → **79** 作业；`node scripts/check-scheduler-registry.mjs --host` **ok（真漂移 0）** |
+| 3 | 从 `cordis.patch.yml` 删除 evolve 的 insert 行（保留 `dsh-los-ops` 同行） | YAML 解析通过；`dsh-los-ops` 仍在；`dsh-memory-evolve` 配置 0 处 |
+| 4 | `dsh plugin --profile web remove dsh-memory-evolve` | pnpm 输出 `- dsh-memory-evolve`；`package.json` 0 处 |
+| 5 | 重启 web 宿主 | `healthy after ~21s (child 51740 -> 20561)`；3080 返回 401（鉴权正常） |
+| 6 | 验证插件树与旧路由 | 252 项 **failed=0**、无 evolve 行；host-tools/memory-tools/inject active；`/memory-evolve/api/pending-skills` → **404**；当前 boot `is already registered` **0** |
+| 7 | 规则与校验器 | `~/.dsh/AGENTS.md` §Memory Writes 改写；`parity-check.mjs` 默认冻结夹具（PARITY OK，self-test 全绿） |
+
+**验证边界（如实记录）**：计划第 5 步要求"新会话工具清单里 `memory`/`dtodo`/`skill_manage`/
+`de_channel_send` 各出现一次"。本机没有无扰动的会话工具枚举 RPC（`tool/list` 等均 404），所以用的
+替代证据是：插件树三行 active + 当前 boot 无重复注册 + evolve 路由 404。**UI 级工具清单仍未逐项截图**。
+
+**保留的东西**：`dsplugins/dsh-memory-evolve` 源码目录（未删，git 历史仍在）；
+`com.echerlos.los-memory-import`（300 s 导入器）继续跑——语料已冻结，它是"有人手工改 markdown"
+时的安全网，成本可忽略。
+
+**回滚**：按备份目录 README 恢复 plist/profile 三件 → `pnpm install` → 重启；语料 tar 解包前先停导入器。
