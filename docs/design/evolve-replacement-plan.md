@@ -1,7 +1,9 @@
 # dsh-memory-evolve → los-memory 替换计划（P0–P5）
 
-状态（2026-11-16 对齐）：P0 ✅ / M1 ✅ / **P2 ✅ 已上线并在观测窗内**（2026-11-14 起 `mode=inject`，§7.0 有实测数）/ **P3 🟡 已实现但未接线**（`dsh-host-tools` 安装后 `disabled: true`）/ **P4 改为「观测窗 + 三面判据」✅ 进行中**（2026-11-14→11-28，双注入不可能：宿主同名 context 会抛）/ **P5 ⬜ 未做**。
+状态（2026-11-29 对齐）：P0 ✅ / M1 ✅ / **P2 ✅ 已上线**（2026-11-14 起 `mode=inject`，§7.0 有实测数）/ **P3 ✅ 已接线**（`dsh-host-tools` / `dsh-memory-tools` 已启用，`memory`/`dtodo`/`skill_manage`/`de_channel_send` 由新插件提供）/ **P4 ✅ 观测窗已收口**（2026-11-14→11-28；之后无 web 会话流量）/ **P5 🟡 写入口已切、卸载未做**（cutover 2026-11-18，2026-11-29 补记；§7.13）。
 路线决定（2026-11-16，用户拍板）：**当前先双写 → 补完 los-memory 缺口 → 再切**；执行口径全部收在 **§7**。
+**2026-11-29 追记**：实际顺序是「先切了写入口，再补记录与回退面」。门禁在切换时是红的（§7.13），
+本文件不修饰这段历史；读 §7.6 时请以 §7.13 的相位重定为准。
 背景与影响半径见会话审计结论（2026-11-13 三路只读盘点）：evolve 是 `~/.dsh/memories` 的**唯一写者**
 + system prompt 的**唯一记忆注入面**；los-memory 此前是**只读影子 + 只读尺子**（`service_contract/`
 自述无 server/socket/db/CLI，且 `grep service_contract` 零外部 importer）。
@@ -217,7 +219,17 @@
    实测全表有 3 条无关漂移（session-index / ai-node-reputation / surge-mesh-observe），拿全表当门等于把切换
    挂在别人家的欠账上）
 
+> **历史注记（2026-11-29）**：这条门**从未全绿**。`dw-observe` 自 2026-11-18T02:44Z 起就有 2 条 fail
+> （`parity_tracks` / `reverse_divergence`），而写入口在 **2026-11-18T12:18:38Z** 已经翻了。所以本节的
+> 9 条是"当初打算怎么判"，不是"切换时的证据"。切换后还按 9 条判会永久红：那 2 条的前提（markdown 是
+> 写者）已经不成立。现行判据见 §7.13 的相位重定；本节的 1/3/6 三条在 cutover 相位被
+> `corpus_contained` 与 `rollback_exportable` 取代，其余六条原样保留。
+
 ### 7.7 本阶段不做的事
+
+> **历史段（2026-11-16 的口径，2026-11-29 已被 §7.13 取代）**：下面三条描述的是切换**前**的边界；
+> 写入口已于 2026-11-18 切换，`mode` 与 `disabled` 已不是那时的值。保留原文是为了让"当时为什么不动"
+> 可复核，不要按它操作。
 
 - 不卸 evolve、不改 `mode: inject`、不动 `dsh-memory-tools` / `dsh-host-tools` 的 `disabled`。
 - 不反向写 `~/.dsh/memories`（单向镜像）；不迁 todo 轨（归宿主 `dtodo`）。
@@ -316,9 +328,52 @@
 | 6 | 证明写侧真的落账 | 用一次 `memory` 写入，然后 `python3 -m memory_tool mem list --track key --limit 3 --format json` 能看到它（`origin:'cli'`） | 同上回滚 |
 | 7 | 退役 `reverse_divergence` | 该判据的前提（markdown 是真源）到此结束：在 `dual_write_observe.py` 里标 `retired` + 本节记一行 | 只改判定器，不影响数据 |
 
-**回滚**：`python3 scripts/p5_atomic_batch.py --revert` + 一次重载。若已产生新记忆（第 6 步之后），
-它们只在账本里 —— 用第 2 步导出的语料快照做对照，或再跑一次 `mem export-evolve --in-place`
-把它们补进 markdown（这正是这份工具存在的理由）。
+**回滚**：`python3 scripts/p5_atomic_batch.py --revert` + 一次重载。**2026-11-29 实测该命令不可用**：
+批是手工翻的，profile 目录里没有 `.bak-p5batch-*`，脚本会直接报"没有 p5batch 备份可回滚"；可用的是
+`cordis.patch.yml.bak-20261119T202007`（批后）与 `.bak-20261114-pre-inject`（批前）两份，手工恢复后重载。
+若已产生新记忆（第 6 步之后），它们只在账本里 —— 用第 2 步导出的语料快照做对照，或再导出一次完整语料
+（`--out-dir <空目录> --in-place`）再**合并覆盖**到现有语料。合并覆盖的三条前置不可省：
+①**先停导入作业**（`launchctl bootout gui/$(id -u)/com.echerlos.los-memory-import`）并确认当前轮已退出；
+②`cp -a ~/.dsh/memories ~/.dsh/backups/memories-before-rollback-$(date +%Y%m%dT%H%M%S)` 留旧目录；
+③`cp -a <导出目录>/. ~/.dsh/memories/`（**不是**整目录替换——那会丢掉 `TODOS*.md` 与 `projects/<a> -> <b>` 别名软链）。
 
 **不在这一批里做的事**：P5 卸载（`dsh plugin remove` / 删 profile 依赖 / 停 `memory-lifecycle-probe` /
 停 `mem-sync-evolve`）。那一步不可逆且需要人确认，见 §6.2。
+
+### 7.13 追记：原子批已于 2026-11-18 执行，以及相位重定（2026-11-29）
+
+**事实**（全部可复核）：
+
+| 项 | 值 | 证据 |
+| --- | --- | --- |
+| 最后一次导入写入 | `2026-11-18T12:12:14Z` | `units.updated_at` where `origin like 'import:evolve%'` |
+| 第一条只进账本的写入 | `2026-11-18T12:18:38Z`（晚 6 分钟） | `units.created_at` where `origin='cli'` |
+| 语料停写 | MEMORY.md 10:33 CST、daily 13:50 CST | 文件 mtime |
+| 批状态在备份里可见 | `cordis.patch.yml.bak-20261119T202007` 已是批后 | `p5_atomic_batch.py --check` rc=0 |
+| 批前状态 | `.bak-20261114-pre-inject`：host-tools/memory-tools `disabled: true`，evolve 无 `disabled` | 同目录备份 |
+| 手工翻的，无审计 | 无 `.bak-p5batch-*`；`--revert` 不可用 | §7.12 回滚段 |
+| 切换时的门 | 2 条 fail（自 11-18T02:44Z 起），7 天连续从未成立 | `dw-2026-11.jsonl` 逐行 |
+
+**相位重定（同一批数据，两把尺子）**：`scripts/dual_write_observe.py` 现在读
+`~/.dsh/memory-inject/cutover.json` 选相位；cutover 相位下
+`parity_tracks` → `corpus_contained`、`reverse_divergence` → `rollback_exportable`。
+
+| | 旧尺子（dual-write） | 新尺子（cutover） |
+| --- | --- | --- |
+| 判定 | `rc=1`，failures=`parity_tracks, reverse_divergence` | `rc=0`，7 pass / 2 na（无 web 会话 ⇒ 具名 na） |
+| 细节 | memory 345 vs 351、project 2937 vs 2938、daily 2961 vs 2962；83 条账本独有 | 同数据 ⇒ 余量 `memory +6, project +1, daily +1`（语料冻结前的上游改写）；导出 `7178/7178` 可放置 |
+| 为什么换 | 两条判据的前提是"markdown 是写者"；切换后该前提消失，永久红 | 新判据问的是切换后真正会坏的两件事：语料里的东西有没有丢、账本还能不能退回语料 |
+
+**回滚面**：`~/.dsh/backups/rollback-corpus-20261129T190713/` = 完整
+`mem export-evolve --out-dir` 产物（7,176 条 + 2 条同文件重复正文跳过 = 7,178；213 文件；6.3 MB；
+0 不可放置），带 `EXPORT.json` 与 README。**不要**把 `--in-place` 指向正在运行的
+`~/.dsh/memories`：2026-11-29 实测同一账本「归档→导出→再导入」后 4→8 条。原因是导出条目不写
+`[id:8hex]`、且 `import_evolve` 走 `dedupe=False` + 导入源键（`evolve:hash:…`），原生 CLI 单元没有
+这个键 ⇒ 首次回导会新建一条；该新建条目带键，所以**第二轮回导不再增长**（`test_ledger_export.py`
+同时断言 2→4 与 4→4）。因此 in-place 是冷动作：先停导入器，再合并覆盖（`cp -a <dir>/. ~/.dsh/memories/`），
+保留 `TODOS*.md` 与项目别名软链。§7.12 第 2 步用 `cp -a` 到副本再合并是对的，本次用"空目录全量导出"
+达到同一目的。
+
+**仍未做**：§6.2 六处依赖（evolve 仍在 profile 依赖里、`mem-sync-evolve` 仍在推冻结语料、
+`memory-lifecycle-probe` 仍读冻结语料、AGENTS.md 仍写 evolve 语义、quick-actions 与 parity-check 未切）；
+desktop profile 无记忆面；`Nowledge` 侧 10 条待审（最近 11-30 过期）。

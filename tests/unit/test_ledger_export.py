@@ -151,3 +151,90 @@ def test_existing_digests_ignores_empty_blocks(tmp_path: Path) -> None:
     path.write_text("a\n§\n\n§\nb\n", encoding="utf-8")
     assert len(split_entries(path.read_text(encoding="utf-8"))) == 2
     assert len(existing_digests(path)) == 2
+
+
+def test_full_export_covers_every_unit_even_with_multiple_states(tmp_path: Path) -> None:
+    """The rollback face is a *full* export: no state may be silently dropped."""
+    conn, ledger = open_ledger(tmp_path / "a.sqlite3")
+    try:
+        with ledger.transaction():
+            ledger.add("memory", "活跃一条")
+        with ledger.transaction():
+            archived = ledger.add("memory", "归档一条")
+        with ledger.transaction():
+            ledger.archive(archived["id"], reason="test")
+        with ledger.transaction():
+            old = ledger.add("memory", "会被取代的一条")
+        with ledger.transaction():
+            ledger.supersede(old["id"], "取代后的新条")
+        units = units_of(ledger)
+    finally:
+        conn.close()
+    assert len(units) == 4
+    report = export_units(units, root=str(tmp_path / "rollback"), dry_run=False)
+    assert report["appended"] + report["skipped_existing"] == 4, report
+    assert report["skipped_unplaceable"] == []
+    # The fresh corpus round-trips every body into a fresh ledger.
+    conn2, ledger2 = open_ledger(tmp_path / "b.sqlite3")
+    try:
+        import_evolve(ledger2, tmp_path / "rollback")
+        bodies = {parse_entry(row.content).body for row in ledger2.list_units(state="all", limit=None)}
+    finally:
+        conn2.close()
+    assert bodies == {"活跃一条", "归档一条", "会被取代的一条", "取代后的新条"}, bodies
+
+
+def test_in_place_export_into_the_live_ledger_duplicates_units(tmp_path: Path) -> None:
+    """Pins the reason ``--in-place`` is a **cold** rollback action, not routine.
+
+    Exported entries carry a ``[date]`` header and no ``[id:8hex]`` (that namespace
+    belongs to evolve), while ``import_evolve`` writes with ``dedupe=False`` and
+    relies on the import-origin key: a native CLI unit has no evolve origin key, so
+    the first re-import creates a second unit with the same meaning. 2026-11-29
+    measured 4 -> 8 on a real ledger.
+
+    The growth is **one-time, not per-run**: the newly created unit does carry an
+    ``evolve:hash:`` key, so importing the same corpus again is idempotent (asserted
+    below). That distinction is what the rollback procedure depends on.
+
+    This test is a guard on the documented limitation: if the importer gains
+    body-aware dedupe across states, it will fail — at which point the warning in
+    ``_cmd_export`` and the rollback procedure must be revisited, not the test.
+    """
+    conn, ledger = open_ledger(tmp_path / "live.sqlite3")
+    try:
+        with ledger.transaction():
+            ledger.add("memory", "活跃一条")
+        with ledger.transaction():
+            archived = ledger.add("memory", "归档一条")
+        with ledger.transaction():
+            ledger.archive(archived["id"], reason="test")
+        units = units_of(ledger)
+        before = len(units)
+        corpus = tmp_path / "live-corpus"
+        export_units(units, root=str(corpus), dry_run=False)
+        import_evolve(ledger, corpus)  # the 300 s importer, still running
+        after_first = len(ledger.list_units(state="all", limit=None))
+        import_evolve(ledger, corpus)  # and its next round
+        after_second = len(ledger.list_units(state="all", limit=None))
+    finally:
+        conn.close()
+    assert before == 2
+    assert after_first == 4, f"expected the documented duplication (2 -> 4), got 2 -> {after_first}"
+    assert after_second == 4, f"the duplication must be one-time, not per-run (got {after_second})"
+
+
+def test_a_project_with_path_separators_is_not_placeable(tmp_path: Path) -> None:
+    """The exporter turns ``project`` into a directory name; traversal must be refused."""
+    unit = {
+        "id": "unit_escape", "track": "key", "project": "../../escape", "branch": None,
+        "slot": None, "day": None, "state": "active",
+        "created_at": "2026-11-29T00:00:00Z", "content": "逃逸",
+    }
+    assert target_path(tmp_path, "key", "../../escape", None) is None
+    assert target_path(tmp_path, "key", "a/b", None) is None
+    assert target_path(tmp_path, "daily", None, "../2026-11-29") is None
+    report = export_units([unit], root=str(tmp_path / "corpus"), dry_run=False)
+    assert report["appended"] == 0
+    assert report["skipped_unplaceable"] == ["unit_escape"]
+    assert not (tmp_path / "escape").exists(), "nothing may be written outside the target root"

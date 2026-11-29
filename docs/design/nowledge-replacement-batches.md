@@ -14,6 +14,9 @@
 - 不变量 I1–I7（`p2-write-path-minimal-loop.md` §1）。
 - 路线图 P0–P6 的阶段语义与指标定义（§9）。批次与阶段是两层：阶段说"要做到什么"，批次说"这一轮交付什么、怎么验收"。
 - Nowledge 仍是**唯一正式写入目标**，直到 B7 完成并记录 cutover epoch。
+  **例外（2026-11-29 追记）**：DSH `web` profile 的写入口已在 **2026-11-18T12:18:38Z** 切到本地账本
+  （`dsh-memory-tools` 提供 `memory` 工具），Nowledge 的 DSH 语料因此冻结在 11-18；这不等于 B7，
+  因为 Kimi/Codex/Grok 等客户端仍以 Nowledge 为主库。证据见 `evolve-replacement-plan.md` §7.13。
 
 ## 1. 事实基线（2026-10-21 10:30–11:00 实测）
 
@@ -158,6 +161,11 @@ Nowledge 有 40+ 子命令，替代不等于逐个复刻。**必需**：写入�
 > [`m1-writable-ledger.md`](m1-writable-ledger.md)。它**只承接 DSH 语料**（原由
 > `dsh-memory-evolve` 写），不写 Nowledge、不接管本批的 Nowledge 主库替换写入权；
 > N1–N11 与跨设备 outbox/receipt 仍未实现。
+>
+> **进展（2026-11-29）**：DSH `web` profile 的**写入口已切**（evolve 停用、`memory` 工具改写账本；
+> 语料 11-18 后无写者）。这使 B3 的"隔离库 + 真实客户端写入 + receipt 可观测"多了一半证据：
+> 真实客户端在写，但回执只到 `events`，N1–N11 的幂等键/outbox/跨设备仍未实现。
+> 回退面与相位重定见 `evolve-replacement-plan.md` §7.13。
 
 - **目的**：把 P2-01 的契约变成能跑的运行时，但**只在隔离库**。
 - **依赖**：B1、B2（写-查闭环要用 B2 的检索）。

@@ -43,20 +43,48 @@ PROJECT_FILES = {
 }
 
 
+def _inside(base: Path, candidate: Path) -> bool:
+    """True only when ``candidate`` resolves inside ``base``.
+
+    The ledger's ``project`` is an operator/agent supplied string. The exporter
+    turns it into a directory name, so an unvalidated value like ``../../x``
+    would write outside the corpus — and the caller's ``finally`` cleanup would
+    never reach it. Resolution (not string prefixes) is what decides.
+    """
+    try:
+        candidate.resolve().relative_to(base.resolve())
+        return True
+    except (ValueError, OSError, RuntimeError):
+        # RuntimeError: a symlink loop; OSError: unreadable parent. Neither is
+        # "inside" in any useful sense.
+        return False
+
+
+def _safe_segment(value: str) -> bool:
+    """One path segment, no separators, not a traversal token."""
+    text = str(value)
+    return bool(text) and text not in (".", "..") and "/" not in text and "\\" not in text
+
+
 def target_path(root: str | os.PathLike[str], track: str, project: str | None,
                 day: str | None, *, archived: bool = False) -> Path | None:
     """Where one unit belongs in an evolve corpus. ``None`` when it cannot be placed."""
     base = Path(root).expanduser()
     if track in ROOT_FILES:
-        return base / ROOT_FILES[track][1 if archived else 0]
+        # The root files are fixed names, but the *file* can be a symlink pointing
+        # outside the corpus; resolving it is what decides.
+        path = base / ROOT_FILES[track][1 if archived else 0]
+        return path if _inside(base, path) else None
     if track in PROJECT_FILES:
-        if not project:
+        if not project or not _safe_segment(project):
             return None
-        return base / "projects" / str(project) / PROJECT_FILES[track][1 if archived else 0]
+        path = base / "projects" / str(project) / PROJECT_FILES[track][1 if archived else 0]
+        return path if _inside(base, path) else None
     if track == "daily":
-        if not day:
+        if not day or not _safe_segment(day):
             return None
-        return base / "daily" / f"{day}.md"
+        path = base / "daily" / f"{day}.md"
+        return path if _inside(base, path) else None
     return None
 
 

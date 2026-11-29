@@ -15,7 +15,7 @@ This document records the current, implemented state of `los-memory`.
 - Derived structures are `records_fts` (FTS5 trigram), `cjk_bigrams` (2-character CJK, which trigram cannot serve), `record_facets` / `record_labels` (kind/project/claim_status/source_app) and the `sync_runs` / `sync_errors` metering ledgers. All are rebuildable from `records` with `shadow reindex`; an index that was never built reports `search_index.state = not_built` instead of answering "no memories". `shadow reindex` ends with an FTS5 `optimize` because it is itself what invalidates the index: it deletes every `records_fts` row and re-inserts them, and FTS5 keeps the deleted terms as tombstones until segments are merged. Measured 2026-10-14, two rebuilds (the 10-10 and 10-13 deploys) had left ~90 MiB of dead segments inside the live index — invisible to `freelist_bytes`, because those pages count as used until the merge. `status.storage` therefore also reports `fts_index_bytes` (index payload summed from the FTS5 shadow table; `dbstat` is a compile-time option so it cannot be relied on, and this is a payload measure to compare against itself over time, not page accounting). `shadow compact [--vacuum]` stays the explicit space lever; it is not scheduled.
 - `project` is **not** a Nowledge field: 0 of 2,457 mirrored records carry `metadata.project`. It is assigned only from a registered label (`memory_tool/shadow_registry.py`) or an explicit `metadata.project` declaration, else `unassigned` — measured 2026-10-14: 622 / 2,339 active records (26.6%) assigned, with 23 records marked `multi` because they genuinely carry two registered project labels. Filtering is label-set membership, so a `multi` record is still found under each of its projects.
 - M3 runs a launchd refresh every 300 seconds, at most 100 records per invocation; the initial baseline used an explicit larger batch. This is a rotating refresh, not a five-minute freshness guarantee for every record. `sync --manifest-cache-seconds N` (default 0 = unchanged production behaviour) can decouple the full listing from the per-record refresh for a measured traffic reduction.
-- Nowledge remains the only formal write target. Raw conversations, Working Memory generation, learned semantic retrieval and primary-write migration are not implemented in the shadow.
+- Nowledge remains the formal write target **for clients other than the DSH web profile** (Kimi / Codex / Grok). Since the 2026-11-18 cutover the DSH web profile writes to the local ledger instead, so Nowledge's DSH corpus is a snapshot that stopped at 2026-11-18 (probe 2026-11-29: a term from a 11-24 ledger entry returns 0 hits in the mirror). Raw conversations, Working Memory generation, learned semantic retrieval and primary-write migration are not implemented in the shadow.
 - Core auto search falls back to LIKE on no FTS match; metadata filters apply to hash-vector ranking; mixed embedded/unembedded records are included; deduplication scopes to project and kind; content edits invalidate old embeddings and refresh content hashes.
 - See `docs/manuals/SHADOW_MEMORY.md`, `docs/reports/2026-10-07-shadow-search-index.md` and `docs/reports/2026-09-26-dual-track.md` for operation and validation boundaries.
 - **Contract facets are attributable (added 2026-10-21, B1).** `record_facets` carries `reason` (why a record is `assigned` / `multi` / `policy_excluded` / `key_label_unmapped` / `unclassified` / `no_labels`), `claim_source` (`record` / `metadata` / `undeclared` / `conflict`), `thread_id` and `has_grounding`. `memory_tool.shadow.coverage()` is the **only** definition of project coverage (active denominator, `multi` not counted as assigned); `scripts/shadow_eval.py` calls it instead of computing its own, which is how 0.249 and 0.2089 came to describe the same corpus on the same day. Live state: **683/2680 = 25.49%**, `coverage_ceiling` **45.65%**, 0 claim conflicts, 0 stale rows. `scripts/shadow_contract_audit.py --strict` (exit 0/1/2) is the audit; the `project ≥80%` target is **not reachable** with today's upstream labels and moved to B3 (`docs/reports/2026-10-21-b1-record-contract.md` §7).
@@ -125,9 +125,41 @@ This document records the current, implemented state of `los-memory`.
 - Measured 2026-11-13 21:2x (live corpus, temp database): 184 files / 6,696 entries
   (memory 340, user 4, key 768, project 2,774, daily 2,810), 19 deprecated + 19 supersede
   edges, 128.9 MB database, first import 5.5 s and the second 0.46 s creating 0.
-- Not implemented here: the injection plugin itself (P2 consumes `snapshot`) and the cutover
-  from `dsh-memory-evolve` (P4). Nothing calls this runtime yet. Design, contract rulings and
-  samples: `docs/design/m1-writable-ledger.md`.
+- Implemented since: the injection plugin (`dsh-memory-inject`, `mode=inject` since 2026-11-14)
+  and the write path (`dsh-memory-tools`, which provides the `memory` tool) both call this
+  runtime. The cutover from `dsh-memory-evolve` happened on **2026-11-18** and was recorded on
+  2026-11-29 (it was not documented at the time). Design, contract rulings and samples:
+  `docs/design/m1-writable-ledger.md`.
+
+## Cutover to the ledger (recorded 2026-11-29)
+
+- **Runtime fact**: the DSH `web` profile runs `dsh-memory-evolve` disabled (`disabled: true`)
+  with `dsh-memory-tools` and `dsh-host-tools` enabled; injection is `dsh-memory-inject` in
+  `mode=inject`. `~/.dsh/memories` has had no writer since **2026-11-18** (MEMORY.md 10:33 CST,
+  daily 13:50 CST). The ledger's last imported write was `2026-11-18T12:12:14Z`; the first
+  ledger-only write was `2026-11-18T12:18:38Z` — six minutes later, which is the cutover instant
+  recorded in `~/.dsh/memory-inject/cutover.json`.
+- **The gate was not green when the flip happened.** `dw-observe` had two failing checks from
+  `2026-11-18T02:44Z`, and its "7 consecutive days rc=0" requirement could not be met. The flip
+  left no `.bak-p5batch` and no execution record; this section and
+  `docs/design/evolve-replacement-plan.md` §7.13 are the retroactive record.
+- **Instrument rebased, not weakened** (`scripts/dual_write_observe.py`): the cutover marker
+  selects the phase. `parity_tracks` → `corpus_contained` (corpus ⊆ ledger; a ledger surplus is
+  expected after the flip and is counted, not failed) and `reverse_divergence` →
+  `rollback_exportable` (a full `--out-dir` export must place every unit and reproduce a canary
+  body). Same data, old ruler: `rc=1`, 2 failures; new ruler: `rc=0`, surplus
+  `memory +6, project +1, daily +1`, export `7178/7178`.
+- **Rollback face exists**: `~/.dsh/backups/rollback-corpus-20261129T190713/` is a complete
+  ledger→markdown export (7,176 entries + 2 intra-file duplicate bodies skipped = 7,178;
+  213 files, 6.3 MB, 0 unplaceable) with its own `EXPORT.json` and README. **`--in-place` on the
+  live corpus is a cold action**: with the importer running, exported entries come back as new
+  units on the first import (measured 4→8 on a live ledger; the second import does not grow,
+  4→4), so a rollback stops the importer first, backs up the directory, and **merges** the export
+  over the live corpus (`cp -a <dir>/. ~/.dsh/memories/`) — never replaces the directory, which
+  would drop `TODOS*.md` and the project alias symlinks.
+- **Not done**: P5 uninstall (evolve plugin/dependency, `mem-sync-evolve`, the lifecycle probe,
+  `~/.dsh/AGENTS.md` §Memory Writes, quick-actions, parity-check), the desktop-profile memory
+  surface, and a write path for the clients that still use Nowledge.
 
 ## Memory hygiene (added 2026-11-03)
 

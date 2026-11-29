@@ -39,6 +39,23 @@ Design rules this file follows:
   importer reports pending work *and* the last import is older than the
   contract; "nothing was written for six hours" is a pass with a named detail.
 
+Two phases, because the same check means different things on either side of the
+cutover (2026-11-18, recorded in ``~/.dsh/memory-inject/cutover.json``):
+
+* ``dual-write`` — the markdown corpus is the writer and the ledger is its
+  mirror. ``parity_tracks`` demands an exact match (pending explains every
+  diff) and ``reverse_divergence`` treats a ledger-only unit as drift.
+* ``cutover`` — the ledger is the writer and the corpus is a frozen rollback
+  snapshot. Parity becomes **containment** (``corpus_contained``: every corpus
+  entry must still be in the ledger; a ledger surplus is expected and counted),
+  and the divergence check becomes **``rollback_exportable``**: a full
+  ledger -> corpus export must place every unit and reproduce a canary body.
+  The old exact-match rule cannot pass after the flip for a structural reason,
+  so leaving it in place would train its readers to ignore it.
+
+Phase selection: ``--phase auto`` (default) uses the cutover marker if present,
+otherwise dual-write. ``--phase dual-write|cutover`` overrides explicitly.
+
 Usage::
 
     python3 scripts/dual_write_observe.py            # human table
@@ -53,9 +70,11 @@ import datetime as _dt
 import glob
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -69,6 +88,7 @@ DEFAULT_ALIAS_MAP = "~/.dsh/storages/path-alias-map.json"
 DEFAULT_PROFILE_PATCH = "~/.dsh/profiles/web/cordis.patch.yml"
 DEFAULT_INJECT_TEXT = "~/syncfolder/project/dsplugins/dsh-memory-inject/lib/text.js"
 DEFAULT_IMPORT_LOG = "~/.dsh/logs/los-memory-import.out.log"
+DEFAULT_CUTOVER = "~/.dsh/memory-inject/cutover.json"
 
 #: Contract values (plan §7.2). Kept as arguments so a fixture run can tighten them.
 MAX_LAG_SECONDS = 300
@@ -85,6 +105,17 @@ TRACKS = ("memory", "user", "key", "project", "daily")
 STATE_PASS = "pass"
 STATE_FAIL = "fail"
 STATE_NA = "na"
+
+PHASE_DUAL = "dual-write"
+PHASE_CUTOVER = "cutover"
+
+#: Checks whose "cannot judge" must not fold into rc=0. Traffic-dependent checks
+#: (``volume`` / ``render_health``) are deliberately absent: no session really is
+#: neither a pass nor a failure.
+REQUIRED_CHECKS = {
+    "corpus_reachable", "parity_tracks", "corpus_contained",
+    "rollback_exportable", "expand_path", "alias_cwd", "importer_alive",
+}
 
 
 def _now() -> _dt.datetime:
@@ -169,6 +200,108 @@ def verdict_divergence(rows: list[dict[str, Any]], allowed: set[str]) -> tuple[s
         return STATE_PASS, f"no ledger-only units outside the allowlist ({len(allowed)} allowed)"
     detail = ", ".join(f"{row.get('id')}({row.get('slot') or '-'})" for row in leaked[:6])
     return STATE_FAIL, f"{len(leaked)} ledger-only active unit(s): {detail}"
+
+
+def verdict_containment(source: dict[str, int], ledger: dict[str, int],
+                        pending_created: dict[str, int],
+                        pending_updated: dict[str, int] | None = None,
+                        refused_admission: int = 0) -> tuple[str, str]:
+    """Cutover phase: the corpus is a frozen snapshot, so it must be a *subset*.
+
+    After the flip the markdown corpus has no writer. The dangerous direction is
+    therefore one-way: an entry that exists in the corpus but not in the ledger
+    would be lost if the corpus were ever used again (rollback), while a ledger
+    surplus is exactly what the new write path produces. Surplus is counted and
+    reported, never failed -- the pre-cutover exact-match rule would stay red
+    forever and teach its readers to ignore it.
+
+    "Nothing pending" is not enough, because a swapped unit can keep the totals
+    equal. The importer already answers the per-entry question in its own dry run:
+    ``created`` = corpus entries with no ledger unit, ``updated`` = entries whose
+    text changed, ``refused_admission`` = entries admission will never accept. In
+    a frozen corpus all three must be 0; any non-zero value is a real hole, not a
+    lag, so no 300 s grace applies here.
+    """
+    missing: list[str] = []
+    surplus: dict[str, int] = {}
+    if sum(int(v or 0) for v in source.values()) == 0:
+        # An empty scan would make every ledger unit look like a "surplus" and the
+        # check would pass while the corpus it claims to verify is unreadable.
+        return STATE_NA, "importer found 0 corpus entries — containment cannot be judged"
+    for track in TRACKS:
+        src = int(source.get(track, 0))
+        led = int(ledger.get(track, 0))
+        pend = int(pending_created.get(track, 0))
+        # ``pending`` entries are in the corpus but not imported yet: not a loss.
+        gap = src - led - pend
+        if gap > 0:
+            missing.append(f"{track}: corpus={src} ledger={led} pending={pend} (missing {gap})")
+        if led - src > 0:
+            surplus[track] = led - src
+    if missing:
+        return STATE_FAIL, "corpus entry missing from the ledger: " + "; ".join(missing)
+    created = sum(int(v or 0) for v in pending_created.values())
+    if created:
+        where = ", ".join(f"{t} {n}" for t, n in pending_created.items() if int(n or 0))
+        return STATE_FAIL, (f"{created} corpus entr(ies) have no ledger unit ({where}) — "
+                            f"the corpus has no writer, so this is a hole, not a lag")
+    updated = sum(int(v or 0) for v in (pending_updated or {}).values())
+    if updated:
+        where = ", ".join(f"{t} {n}" for t, n in (pending_updated or {}).items() if int(n or 0))
+        return STATE_FAIL, (f"{updated} corpus entr(ies) differ from the ledger text ({where}) — "
+                            f"the corpus was edited after the freeze, or the ledger lost a revision")
+    if int(refused_admission or 0) > 0:
+        return STATE_FAIL, (f"{int(refused_admission)} corpus entr(ies) were refused by admission "
+                            f"and can never reach the ledger")
+    if surplus:
+        detail = ", ".join(f"{track} +{n}" for track, n in surplus.items())
+        return STATE_PASS, f"corpus contained in the ledger (ledger surplus: {detail})"
+    return STATE_PASS, "corpus and ledger match (no surplus)"
+
+
+def verdict_rollback_export(*, rc: int, ok: bool, mode: str, considered: int,
+                            ledger_total: int, appended: int, skipped_existing: int,
+                            unplaceable: list[str], canary_ok: bool | None,
+                            db_match: bool = True, error: str = "") -> tuple[str, str]:
+    """Cutover phase: prove the ledger can still be turned back into a corpus.
+
+    This checks the **mechanism**, not a continuously-mutated corpus: a rollback
+    may be executed at any time by exporting the ledger into a fresh directory
+    (``--out-dir``) and swapping it in with the importer stopped. What must hold
+    is that every unit is placeable, that nothing silently disappears between
+    the unit count and the export report, and that a known body is really in the
+    output (a report that lies about what it wrote is the failure mode here).
+
+    Every number used here comes from the exporter's own report, so the checks
+    are deliberately cross-referenced rather than trusted: the report must claim
+    ``mode=write``, its ``considered`` must equal the ledger unit count read by
+    this process from the **same** ``--db``, and ``appended + skipped`` must
+    equal ``considered`` exactly (a surplus is as wrong as a shortfall).
+    """
+    if rc != 0:
+        return STATE_FAIL, f"export rc={rc}: {error[:200]}"
+    if not ok:
+        return STATE_FAIL, "export returned ok=false"
+    if str(mode) != "write":
+        return STATE_FAIL, f"export reported mode={mode!r}, expected 'write'"
+    if not db_match:
+        return STATE_FAIL, "export read a different database than this check"
+    if considered <= 0:
+        return STATE_FAIL, "export considered 0 units (nothing to roll back?)"
+    if considered != int(ledger_total):
+        return STATE_FAIL, (f"export considered {considered} unit(s) but the ledger has "
+                            f"{ledger_total}")
+    if unplaceable:
+        return STATE_FAIL, f"{len(unplaceable)} unit(s) cannot be placed in a corpus: {', '.join(unplaceable[:5])}"
+    placed = int(appended) + int(skipped_existing)
+    if placed != considered:
+        return STATE_FAIL, (f"export placed {placed}/{considered} unit(s) — the report "
+                            f"and the units disagree")
+    if canary_ok is False:
+        return STATE_FAIL, "canary body is missing from the exported corpus"
+    if canary_ok is None:
+        return STATE_NA, f"export placed {placed}/{considered} unit(s); no canary body was readable"
+    return STATE_PASS, f"export placed {placed}/{considered} unit(s); canary body present"
 
 
 def verdict_volume(row: dict[str, Any] | None, max_chars: int, now: _dt.datetime) -> tuple[str, str]:
@@ -330,10 +463,18 @@ def open_ledger(db_path: str) -> sqlite3.Connection:
     raise sqlite3.Error(f"cannot open ledger read-only: {path}")
 
 
-def importer_dry_run(repo: str, root: str, timeout: int = 180) -> dict[str, Any]:
-    """Ask the importer itself what the corpus contains and what is still pending."""
+def importer_dry_run(repo: str, root: str, db_path: str | None = None,
+                     timeout: int = 180) -> dict[str, Any]:
+    """Ask the importer itself what the corpus contains and what is still pending.
+
+    ``--db`` is passed through when known: the importer's ``created`` count is a
+    query about *a specific* ledger, so letting it default while the rest of the
+    run reads ``--db`` would compare two different databases.
+    """
     cmd = [sys.executable, "-m", "memory_tool", "mem", "import-evolve", "--dry-run", "--format", "json",
            "--root", _expand(root)]
+    if db_path:
+        cmd += ["--db", _expand(db_path)]
     proc = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=timeout)
     if proc.returncode != 0:
         raise RuntimeError(f"import-evolve --dry-run rc={proc.returncode}: {(proc.stderr or proc.stdout)[:300]}")
@@ -360,6 +501,88 @@ def load_json(path: str) -> Any:
             return json.load(fh)
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def resolve_phase(marker_path: str, explicit: str | None = None) -> tuple[str | None, dict[str, Any] | None, str]:
+    """Which contract applies: pre-cutover mirror, or post-cutover rollback snapshot.
+
+    The marker is a fact on disk, not an argument: ``--phase`` exists for tests
+    and for re-judging a fixture, but the default must reflect what actually
+    happened, otherwise every operator has to remember a flag.
+
+    ``None`` (with a reason) means the marker **exists but cannot be trusted**
+    (partial write, bad JSON, wrong schema). Falling back to dual-write there
+    would silently swap the contract, which is exactly the failure this function
+    exists to prevent.
+    """
+    if explicit in (PHASE_DUAL, PHASE_CUTOVER):
+        marker = load_json(marker_path)
+        reason = f"explicit --phase {explicit}"
+        if isinstance(marker, dict):
+            reason += f"; marker epoch {marker.get('epoch')}"
+        return explicit, (marker if isinstance(marker, dict) else None), reason
+    path = _expand(marker_path)
+    if not os.path.lexists(path):
+        return PHASE_DUAL, None, "no cutover marker"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return None, None, f"cutover marker unreadable or not JSON: {exc}"
+    if not isinstance(raw, dict) or raw.get("schema") != 1:
+        return None, None, "cutover marker invalid (needs an object with schema=1)"
+    epoch = raw.get("epoch")
+    if not isinstance(epoch, str) or not epoch.strip():
+        return None, None, "cutover marker invalid (epoch must be a non-empty string)"
+    try:
+        parsed = _dt.datetime.fromisoformat(epoch.replace("Z", "+00:00"))
+    except ValueError:
+        return None, None, f"cutover marker invalid (epoch is not ISO-8601: {epoch!r})"
+    if parsed.tzinfo is None:
+        return None, None, "cutover marker invalid (epoch must carry a timezone)"
+    return PHASE_CUTOVER, raw, f"cutover marker {path}"
+
+
+def staging_export(repo: str, out_dir: str, db_path: str | None = None,
+                   timeout: int = 300) -> dict[str, Any]:
+    """Write a complete ledger -> corpus export into a fresh directory.
+
+    ``--db`` is explicit for the same reason as ``importer_dry_run``: the units
+    counted and the canary read by the caller come from one database, and the
+    export must read that same one.
+    """
+    args = ["export-evolve", "--out-dir", out_dir, "--in-place"]
+    if db_path:
+        args += ["--db", _expand(db_path)]
+    rc, payload = mem_json(repo, args, timeout=timeout)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    ok = bool(payload.get("ok")) if isinstance(payload, dict) else False
+    if not isinstance(data, dict):
+        return {"rc": rc, "data": None, "ok": ok, "error": str(payload)[:300]}
+    return {"rc": rc, "data": data, "ok": ok, "error": ""}
+
+
+def canary_slice(text: str, limit: int = 60) -> str | None:
+    """A short, literal slice of a body: long enough to be unique, short enough to grep."""
+    for line in str(text or "").splitlines():
+        stripped = line.strip()
+        if len(stripped) >= 16 and "\u00a7" not in stripped:
+            return stripped[:limit]
+    return None
+
+
+def dir_contains_text(directory: str, needle: str) -> bool:
+    if not needle:
+        return False
+    for base, _dirs, files in os.walk(directory):
+        for name in files:
+            try:
+                with open(os.path.join(base, name), encoding="utf-8", errors="replace") as fh:
+                    if needle in fh.read():
+                        return True
+            except OSError:
+                continue
+    return False
 
 
 def max_chars_from_patch(path: str, default: int = 100_000) -> int:
@@ -407,6 +630,11 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     metrics: dict[str, Any] = {}
     now = _now()
+    phase, cutover, phase_reason = resolve_phase(args.cutover_marker, args.phase)
+    metrics["phase"] = phase
+    metrics["phase_reason"] = phase_reason
+    if isinstance(cutover, dict):
+        metrics["cutover_epoch"] = cutover.get("epoch")
 
     root = _expand(args.root)
     db_path = _expand(args.db)
@@ -434,12 +662,30 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
             "failures": [],
             "unjudgeable": ["corpus_reachable"],
             "metrics": metrics,
+            "phase": phase,
+            "cutover": cutover,
         }
     checks.append(_check("corpus_reachable", STATE_PASS, f"corpus {root} and ledger read-only"))
 
+    # A marker that exists but cannot be trusted must not silently select a
+    # different contract: that is "cannot judge", not "dual-write".
+    if phase is None:
+        checks.append(_check("phase", STATE_NA, phase_reason))
+        return {
+            "verdict": "unjudgeable",
+            "rc": 2,
+            "reason": phase_reason,
+            "checks": checks,
+            "failures": [],
+            "unjudgeable": ["phase"],
+            "metrics": metrics,
+            "phase": None,
+            "cutover": None,
+        }
+
     # Shared inputs: the importer's own view of the corpus.
     try:
-        importer = importer_dry_run(REPO_ROOT, root)
+        importer = importer_dry_run(REPO_ROOT, root, db_path)
     except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
         importer = None
         importer_error = str(exc)[:300]
@@ -454,9 +700,10 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
     metrics["ledger_import_units"] = ledger_counts
     metrics["ledger_total_units"] = int(conn.execute("SELECT COUNT(*) FROM units").fetchone()[0])
 
-    # 2. parity_tracks -------------------------------------------------------
+    # 2. parity_tracks (dual-write) / corpus_contained (cutover) -------------
     if importer is None:
-        checks.append(_check("parity_tracks", STATE_NA, f"importer unavailable: {importer_error}"))
+        check_name = "corpus_contained" if phase == PHASE_CUTOVER else "parity_tracks"
+        checks.append(_check(check_name, STATE_NA, f"importer unavailable: {importer_error}"))
         checks.append(_check("import_lag", STATE_NA, f"importer unavailable: {importer_error}"))
     else:
         source = {track: int((importer["tracks"].get(track) or {}).get("entries", 0)) for track in TRACKS}
@@ -467,9 +714,30 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
         metrics["source_entries"] = source
         metrics["pending_created"] = pending_new
         metrics["pending_updated"] = pending_rev
-        state, detail = verdict_parity(source, ledger_counts, pending_new)
-        checks.append(_check("parity_tracks", state, detail, source=source, ledger=ledger_counts,
-                             pending_created=pending_new, pending_updated=pending_rev))
+        # The waiting time of the current backlog is shared by containment (a stale
+        # pending entry is a real loss) and lag (the 300 s contract). Compute it once.
+        total_pending = sum(pending_new.values()) + sum(pending_rev.values())
+        pending_age = None
+        if total_pending > 0:
+            pending_tracks = [t for t in TRACKS
+                              if int(pending_new.get(t, 0)) + int(pending_rev.get(t, 0)) > 0]
+            pending_age = verdict_pending_wait(
+                [mtime for track in pending_tracks for mtime in track_mtimes(root, track)], now.timestamp())
+            if pending_age is not None:
+                metrics["pending_wait_s"] = round(pending_age, 1)
+        if phase == PHASE_CUTOVER:
+            refused = int(importer.get("refused_admission") or 0)
+            if refused:
+                metrics["refused_admission"] = refused
+            state, detail = verdict_containment(source, ledger_counts, pending_new,
+                                                pending_rev, refused)
+            checks.append(_check("corpus_contained", state, detail, source=source,
+                                 ledger=ledger_counts, pending_created=pending_new,
+                                 pending_updated=pending_rev, refused_admission=refused))
+        else:
+            state, detail = verdict_parity(source, ledger_counts, pending_new)
+            checks.append(_check("parity_tracks", state, detail, source=source, ledger=ledger_counts,
+                                 pending_created=pending_new, pending_updated=pending_rev))
 
         # 3. import_lag ------------------------------------------------------
         newest_row = conn.execute(
@@ -483,41 +751,85 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
                 age = (now - ts).total_seconds()
             except ValueError:
                 age = float("inf")
-        total_pending = sum(pending_new.values()) + sum(pending_rev.values())
-        pending_age = None
-        if total_pending > 0:
-            pending_tracks = [t for t in TRACKS
-                              if int(pending_new.get(t, 0)) + int(pending_rev.get(t, 0)) > 0]
-            pending_age = verdict_pending_wait(
-                [mtime for track in pending_tracks for mtime in track_mtimes(root, track)], now.timestamp())
         if pending_age is not None:
             age = pending_age
-            metrics["pending_wait_s"] = round(pending_age, 1)
         state, detail = verdict_lag(age, total_pending, args.max_lag_seconds)
         metrics["last_import"] = newest_import
         metrics["last_import_age_s"] = None if age == float("inf") else round(age)
         checks.append(_check("import_lag", state, detail, pending=total_pending,
                              max_lag_seconds=args.max_lag_seconds))
 
-    # 4. reverse_divergence --------------------------------------------------
-    allow_raw = load_json(args.allowlist)
-    allowed: set[str] = set()
-    if isinstance(allow_raw, dict):
-        for item in allow_raw.get("ids") or []:
-            if isinstance(item, dict) and isinstance(item.get("id"), str):
-                allowed.add(item["id"])
-            elif isinstance(item, str):
-                allowed.add(item)
-    leaked_rows = [
-        {"id": row["id"], "slot": row["slot"], "created_at": row["created_at"]}
-        for row in conn.execute(
-            "SELECT id, slot, created_at FROM units "
-            "WHERE origin = 'cli' AND state = 'active' ORDER BY created_at"
-        )
-    ]
-    state, detail = verdict_divergence(leaked_rows, allowed)
-    checks.append(_check("reverse_divergence", state, detail,
-                         leaked=[row["id"] for row in leaked_rows if row["id"] not in allowed][:10]))
+    # 4. reverse_divergence (dual-write) / rollback_exportable (cutover) -----
+    if phase == PHASE_CUTOVER:
+        # A full export into a fresh directory is the actual rollback procedure's
+        # first step; checking it here means a broken exporter is found before the
+        # day someone needs it, not during the rollback.
+        staging = tempfile.mkdtemp(prefix="los-memory-rollback-export-")
+        canary = None
+        try:
+            for row in conn.execute(
+                "SELECT u.id, r.content FROM units u "
+                "JOIN revisions r ON r.unit_id = u.id "
+                "WHERE u.state = 'active' AND r.revision = ("
+                "  SELECT MAX(revision) FROM revisions WHERE unit_id = u.id) "
+                "ORDER BY (u.origin = 'cli') DESC, u.created_at DESC LIMIT 10"
+            ):
+                canary = canary_slice(row["content"])
+                if canary:
+                    break
+            try:
+                exported = staging_export(REPO_ROOT, staging, db_path)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                exported = {"rc": 99, "data": None, "ok": False, "error": str(exc)}
+            data = exported.get("data") or {}
+            considered = int(data.get("units_considered") or 0)
+            appended = int(data.get("appended") or 0)
+            skipped_existing = int(data.get("skipped_existing") or 0)
+            unplaceable = list(data.get("skipped_unplaceable") or [])
+            reported_db = str(data.get("db") or "")
+            db_match = bool(reported_db) and (
+                os.path.realpath(_expand(reported_db)) == os.path.realpath(db_path))
+            canary_ok = dir_contains_text(staging, canary) if canary else None
+            state, detail = verdict_rollback_export(
+                rc=int(exported.get("rc") or 0), ok=bool(exported.get("ok")),
+                mode=str(data.get("mode") or ""), considered=considered,
+                ledger_total=int(metrics.get("ledger_total_units") or 0),
+                appended=appended, skipped_existing=skipped_existing,
+                unplaceable=unplaceable, canary_ok=canary_ok,
+                db_match=db_match, error=str(exported.get("error") or ""),
+            )
+            metrics["rollback_export"] = {
+                "considered": considered, "appended": appended,
+                "skipped_existing": skipped_existing,
+                "unplaceable": len(unplaceable), "canary": canary_ok,
+                "db_match": db_match,
+            }
+            checks.append(_check("rollback_exportable", state, detail,
+                                 considered=considered, appended=appended,
+                                 skipped_existing=skipped_existing,
+                                 unplaceable=len(unplaceable), canary_ok=canary_ok,
+                                 db_match=db_match))
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+    else:
+        allow_raw = load_json(args.allowlist)
+        allowed: set[str] = set()
+        if isinstance(allow_raw, dict):
+            for item in allow_raw.get("ids") or []:
+                if isinstance(item, dict) and isinstance(item.get("id"), str):
+                    allowed.add(item["id"])
+                elif isinstance(item, str):
+                    allowed.add(item)
+        leaked_rows = [
+            {"id": row["id"], "slot": row["slot"], "created_at": row["created_at"]}
+            for row in conn.execute(
+                "SELECT id, slot, created_at FROM units "
+                "WHERE origin = 'cli' AND state = 'active' ORDER BY created_at"
+            )
+        ]
+        state, detail = verdict_divergence(leaked_rows, allowed)
+        checks.append(_check("reverse_divergence", state, detail,
+                             leaked=[row["id"] for row in leaked_rows if row["id"] not in allowed][:10]))
 
     # 5. expand_path ---------------------------------------------------------
     hint_text = ""
@@ -537,7 +849,7 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
     else:
         unit_id = target["id"]
         try:
-            rc, payload = mem_json(REPO_ROOT, ["expand", "--id", unit_id])
+            rc, payload = mem_json(REPO_ROOT, ["expand", "--id", unit_id, "--db", db_path])
         except (subprocess.TimeoutExpired, OSError) as exc:
             rc, payload = 99, {"raw": str(exc)}
         data = payload.get("data") if isinstance(payload, dict) else None
@@ -557,8 +869,14 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
         else:
             expand_state = STATE_PASS
             expand_detail = f"`mem expand --id {unit_id}` returned {len(body)} chars"
-    combined_state = STATE_FAIL if STATE_FAIL in (expand_state, hint_state) else (
-        STATE_PASS if STATE_PASS in (expand_state, hint_state) else STATE_NA)
+    # fail > na > pass: a failed half must not be masked by a passing half, and a
+    # half that could not be judged must not read as "both passed".
+    if STATE_FAIL in (expand_state, hint_state):
+        combined_state = STATE_FAIL
+    elif STATE_NA in (expand_state, hint_state):
+        combined_state = STATE_NA
+    else:
+        combined_state = STATE_PASS
     checks.append(_check("expand_path", combined_state, f"cli: {expand_detail}; hint: {hint_detail}",
                          cli_state=expand_state, hint_state=hint_state))
 
@@ -570,7 +888,8 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
         def key_count(cwd: str) -> int | None:
             try:
                 rc, payload = mem_json(REPO_ROOT, ["snapshot", "--json", "--cwd", cwd,
-                                                  "--max-entries", "600"], timeout=180)
+                                                  "--max-entries", "600", "--db", db_path],
+                             timeout=180)
             except (subprocess.TimeoutExpired, OSError):
                 return None
             if rc != 0 or not isinstance(payload, dict):
@@ -630,15 +949,27 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
 
     failures = [row["name"] for row in checks if row["state"] == STATE_FAIL]
     unjudgeable = [row["name"] for row in checks if row["state"] == STATE_NA]
-    verdict = "fail" if failures else "pass"
+    # ``volume`` / ``render_health`` are traffic-dependent: "no session asked for a
+    # prompt" really is not a pass or a failure. The required checks are different —
+    # if the rollback surface or the corpus containment cannot be judged, the run
+    # must not report rc=0, because that would read as "the cutover is safe".
+    required_na = [name for name in unjudgeable if name in REQUIRED_CHECKS]
+    if failures:
+        verdict, rc = "fail", 1
+    elif required_na:
+        verdict, rc = "unjudgeable", 2
+    else:
+        verdict, rc = "pass", 0
     return {
         "verdict": verdict,
-        "rc": 1 if failures else 0,
-        "reason": "; ".join(failures) or None,
+        "rc": rc,
+        "reason": "; ".join(failures) or ("; ".join(required_na) or None),
         "checks": checks,
         "failures": failures,
         "unjudgeable": unjudgeable,
         "metrics": metrics,
+        "phase": phase,
+        "cutover": cutover,
     }
 
 
@@ -712,6 +1043,78 @@ def self_test() -> int:
       verdict_render_health([ok_render, {**ok_render, "ok": False, "error": "timeout"}]), STATE_FAIL)
     t("render health: empty window", verdict_render_health([]), STATE_NA)
 
+    # cutover-phase rules ----------------------------------------------------
+    zeros = {k: 0 for k in base}
+    t("containment: exact", verdict_containment(base, dict(base), zeros), STATE_PASS)
+    t("containment: ledger surplus is expected after the flip (not drift)",
+      verdict_containment(base, {**base, "key": 900}, zeros), STATE_PASS)
+    t("containment: corpus entry missing from the ledger (negative control)",
+      verdict_containment(base, {**base, "key": 800}, zeros), STATE_FAIL)
+    t("containment: equal totals but one corpus entry is new (negative control)",
+      verdict_containment(base, dict(base), {**zeros, "key": 1}), STATE_FAIL)
+    t("containment: corpus text differs from the ledger (negative control)",
+      verdict_containment(base, dict(base), zeros, {**zeros, "key": 1}), STATE_FAIL)
+    t("containment: admission refused an entry (negative control)",
+      verdict_containment(base, dict(base), zeros, zeros, 1), STATE_FAIL)
+    t("containment: fresh pending import is still a hole in a frozen corpus (negative control)",
+      verdict_containment(base, {**base, "key": 815}, {**zeros, "key": 2}), STATE_FAIL)
+    t("containment: an empty corpus scan cannot judge (negative control)",
+      verdict_containment({k: 0 for k in base}, base, zeros), STATE_NA)
+
+    good_export = dict(rc=0, ok=True, mode="write", considered=100, ledger_total=100,
+                       appended=97, skipped_existing=3, unplaceable=[], canary_ok=True,
+                       error="")
+    t("rollback: complete export", verdict_rollback_export(**good_export), STATE_PASS)
+    t("rollback: exporter failed (negative control)",
+      verdict_rollback_export(**{**good_export, "rc": 1}), STATE_FAIL)
+    t("rollback: envelope not ok (negative control)",
+      verdict_rollback_export(**{**good_export, "ok": False}), STATE_FAIL)
+    t("rollback: dry-run report (negative control)",
+      verdict_rollback_export(**{**good_export, "mode": "dry-run"}), STATE_FAIL)
+    t("rollback: 0 units considered (negative control)",
+      verdict_rollback_export(**{**good_export, "considered": 0, "ledger_total": 0,
+                                 "appended": 0, "skipped_existing": 0}), STATE_FAIL)
+    t("rollback: considered disagrees with the ledger (negative control)",
+      verdict_rollback_export(**{**good_export, "considered": 101, "appended": 98}), STATE_FAIL)
+    t("rollback: a unit the exporter cannot place (negative control)",
+      verdict_rollback_export(**{**good_export, "unplaceable": ["unit_x"]}), STATE_FAIL)
+    t("rollback: report and units disagree (negative control)",
+      verdict_rollback_export(**{**good_export, "appended": 90, "skipped_existing": 1}), STATE_FAIL)
+    t("rollback: report over-counts (negative control)",
+      verdict_rollback_export(**{**good_export, "appended": 101}), STATE_FAIL)
+    t("rollback: export read another database (negative control)",
+      verdict_rollback_export(**{**good_export, "db_match": False}), STATE_FAIL)
+    t("rollback: canary missing (negative control)",
+      verdict_rollback_export(**{**good_export, "canary_ok": False}), STATE_FAIL)
+    t("rollback: no canary readable ⇒ na, not pass",
+      verdict_rollback_export(**{**good_export, "canary_ok": None}), STATE_NA)
+
+    t("canary slice: skips separators and short lines",
+      canary_slice("§\nok\n这是足够长的一行正文内容用来做金丝雀"), "这是足够长的一行正文内容用来做金丝雀")
+    t("canary slice: nothing usable", canary_slice("§\n短"), None)
+
+    phase_dir = tempfile.mkdtemp(prefix="dw-phase-test-")
+    try:
+        absent = os.path.join(phase_dir, "cutover.json")
+        t("phase: no marker ⇒ dual-write", resolve_phase(absent)[0], PHASE_DUAL)
+        with open(absent, "w", encoding="utf-8") as fh:
+            json.dump({"schema": 1, "epoch": "2026-11-18T12:12:14Z"}, fh)
+        t("phase: marker ⇒ cutover", resolve_phase(absent)[0], PHASE_CUTOVER)
+        t("phase: explicit override wins", resolve_phase(absent, PHASE_DUAL)[0], PHASE_DUAL)
+        t("phase: marker epoch is surfaced", resolve_phase(absent)[1].get("epoch"),
+          "2026-11-18T12:12:14Z")
+        with open(absent, "w", encoding="utf-8") as fh:
+            json.dump({"schema": 1}, fh)  # no epoch
+        t("phase: marker without epoch ⇒ cannot judge", resolve_phase(absent)[0], None)
+        with open(absent, "w", encoding="utf-8") as fh:
+            fh.write('{"schema": 1, "epoch": ')
+        t("phase: half-written marker ⇒ cannot judge", resolve_phase(absent)[0], None)
+        with open(absent, "w", encoding="utf-8") as fh:
+            json.dump([1, 2], fh)
+        t("phase: non-object marker ⇒ cannot judge", resolve_phase(absent)[0], None)
+    finally:
+        shutil.rmtree(phase_dir, ignore_errors=True)
+
     bad = 0
     for label, got, want in cases:
         # Two case shapes: a verdict tuple `(state, detail)` from the pure helpers, and
@@ -757,6 +1160,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile-patch", default=DEFAULT_PROFILE_PATCH)
     parser.add_argument("--inject-text", default=DEFAULT_INJECT_TEXT)
     parser.add_argument("--import-log", default=DEFAULT_IMPORT_LOG)
+    parser.add_argument("--cutover-marker", default=DEFAULT_CUTOVER)
+    parser.add_argument("--phase", choices=(PHASE_DUAL, PHASE_CUTOVER), default=None,
+                        help="override the phase (default: marker on disk decides)")
     parser.add_argument("--importer-max-age-hours", type=float, default=IMPORTER_MAX_AGE_HOURS)
     parser.add_argument("--render-window-hours", type=float, default=RENDER_WINDOW_HOURS)
     parser.add_argument("--max-lag-seconds", type=float, default=MAX_LAG_SECONDS)
@@ -767,7 +1173,9 @@ def main(argv: list[str] | None = None) -> int:
 
     payload = collect(args)
     payload["generatedAt"] = _iso(_now())
-    payload["contract"] = {"max_lag_seconds": args.max_lag_seconds, "hard_lag_seconds": HARD_LAG_SECONDS}
+    payload["contract"] = {"max_lag_seconds": args.max_lag_seconds,
+                           "hard_lag_seconds": HARD_LAG_SECONDS,
+                           "phase": payload.get("phase")}
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:

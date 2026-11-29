@@ -463,6 +463,18 @@ def _cmd_export(args: argparse.Namespace) -> int:
         lines.append(f"  {bucket['path']}: +{bucket['appended']} (已存在 {bucket['skipped']})")
     if dry_run:
         lines.append("（dry-run：加 --in-place 才真的写；回滚前先 --out 到 staging 目录核对）")
+    else:
+        # Emitted on stderr as well as in the text body: the JSON envelope is what
+        # callers read, and the hazard is real only when the target is the corpus a
+        # live importer watches. A staging --out-dir is the intended rollback path.
+        live_corpus = os.path.realpath(os.path.expanduser(target_root)) == \
+            os.path.realpath(os.path.expanduser("~/.dsh/memories"))
+        if live_corpus:
+            warning = ("in-place 写进运行中的语料：导入器下一轮会把这些条目按新正文再导一遍 ⇒ 账本重复"
+                       "（2026-11-29 实测 4→8）。回滚请用 `--out-dir <空目录> --in-place` 生成完整语料，"
+                       "停掉导入器后再换入。")
+            sys.stderr.write(f"⚠ {warning}\n")
+            lines.append(f"⚠ {warning}")
     return _ok(args, "mem export-evolve", data, context, "\n".join(lines))
 
 
