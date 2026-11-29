@@ -41,6 +41,9 @@ units_fts(trigram) / cjk_bigrams(term, unit_id)              -- 派生，可重�
 | `mem replace` | `--id --content/--content-file -` |
 | `mem supersede` | `--id --content/--content-file - [--slot]` |
 | `mem archive` | `--id [--reason]` |
+| `mem merge` | `<ids...> --content/--content-file - [--slot] [--evidence] [--claim-status]`（同 scope、≥2、全 active） |
+| `mem split` | `--id [--reason]`（从 merge 清单还原） |
+| `mem erase` | `--id --reason --yes`（不可逆；回执列出剩余与不可达副本） |
 | `mem list` | `--track --project --branch --day --state {active,archived,deprecated,all} --limit --offset` |
 | `mem expand` | `--id`（unit + 全部 revisions + events） |
 | `mem search` | `<query> --track --project --limit --include-archived --rebuild-index` |
@@ -137,7 +140,7 @@ python3 -m memory_tool mem import-evolve --root ~/.dsh/memories --db <临时库>
 
 ## 6. 测试
 
-`tests/unit/test_ledger_{store,import,cli,snapshot}.py`：**69 条**，`python3 -m pytest tests/unit/test_ledger_store.py tests/unit/test_ledger_import.py tests/unit/test_ledger_cli.py tests/unit/test_ledger_snapshot.py -q`。
+`tests/unit/test_ledger_{store,import,cli,snapshot,export,lifecycle}.py`：**106 条**（`lifecycle` 20 条见 §9；`export` 9 条是回退面），`python3 -m pytest tests/unit/test_ledger_store.py tests/unit/test_ledger_import.py tests/unit/test_ledger_cli.py tests/unit/test_ledger_snapshot.py tests/unit/test_ledger_export.py tests/unit/test_ledger_lifecycle.py -q`。
 
 **已修的缺陷（2026-11-13 真库联调发现）**：`_render_track` 的预算按**正文**长度计费，而 `summary` 模式只发摘要 ⇒ 340 条摘要（32.7k 字符）被判超 200k 预算、`truncated=130`；注入侧不看 `truncated` 就等于**静默丢条**。修法 = 按实际发射字符计费（`full` 分支才按正文）。回归 `test_budget_is_charged_for_what_is_emitted_not_the_body` / `test_truncation_follows_the_title_budget` / `test_full_mode_budget_still_charges_the_body`：把旧实现放回去前两条必红，把 `full` 分支改成按摘要计第三条必红（两种变异均已实测）。
 负向控制（每条都验证"守卫坏掉就会红"）：同 slot 第二个 add 必须把旧条 deprecated 且 `same_slot_multi_active==0`；**同名 slot 换 project 不得被弃**；重复 add 幂等且 revisions 不增；supersede 链只剩一个 active；archive 后 list 不含而 expand 可读；replace 打在 archived 上被拒；空 content ⇒ exit 2；库缺失 ⇒ exit 2 且**不创建文件**；dry-run 前后 events/revisions 不变且缺失库不被创建；events 历史行逐字节不变；`§` 行内不切（并断言 naive split 会切）；导入第二遍 created=0；`[supersedes:]` 落成真边；改文变修订不变单元；symlink 别名只导一次；TODOS 计数且零导入；`--only` 生效；语料根缺失 ⇒ exit 2；`mem` 不落 profile 库（重定向 HOME 验）。
@@ -148,7 +151,7 @@ python3 -m memory_tool mem import-evolve --root ~/.dsh/memories --db <临时库>
 
 未做 / 仍需决策：
 
-**未做（明确留给后续阶段）**：注入面 P2（DSH 侧读/写入口、`memory` 工具接管、Working Memory/bundle、提示注入与披露）与切换 P4（evolve 停写、水位、语料↔库对账、双写与回退剧本、fail-closed 门禁）。本层目前是"能写、能查、能导入"的底座，**没有任何调用方**。
+**已由后续阶段接上（2026-11-29 更正）**：注入面 P2（`dsh-memory-inject`，mode=inject）与写入口 P4 都已上线——DSH web profile 自 2026-11-18 起用本层作为唯一写者，本层不再是"没有调用方"。仍未做的是这一层之上的 B4（Working Memory/bundle/handoff）与 B5 的计划器集成（见 §9）。
 
 1. **project slug 覆盖 11/73**（§2.2）。要不要把"会话 cwd 台账"（如 `dsh_session_catalog` / session 记录里的 cwd 列表）也作为**声明的**候选来源喂进反解？那仍是查表，但会引入新的数据依赖，属 P2 决策。
 2. **`snapshot` 默认 caps 已按现网尺度校准（2026-11-13）**：`max_entries=500` / `max_chars=120000` / `summary_chars=160`，实测默认下 memory/user/key 三轨零截断（evolve 现网注入约 67k 字符，两边不互为短板；P2 侧传 `maxEntries=600`）。最终注入体积仍以 P2 diff 为准——这里给的是"不会平白丢条"的下限。
@@ -180,3 +183,31 @@ degraded=[]
 `key count=451` 是**分支过滤后**的条数（该 project 的 key 活跃条共 451，其中 419 条无 `[branch:]` 标签、32 条带 `main`）；换 `--branch superagent/T104-…` 得 419——过滤是真生效的，不是空转。
 
 同一 cwd 抬到 `--max-entries 800 --max-chars 200000` 结果不变（三轨仍 340/4/451 全发射）。**旧实现**在同一条命令下是 `memory n=210/trunc=130`、`key n=178/trunc=273`，而实际发射的摘要只有 32,664 / 21,630 字符——这就是"计费对象不是发射对象"的可复现证据。
+
+## 9. 生命周期动作：merge / split / erase（B5，2026-11-29）
+
+这三条对应 `memory-hygiene-and-consolidation.md` §5 的状态机；实现只做**存储层**，
+复审队列与 `plan_id` 仍归清理计划器（`hygiene_cleanup.py`）那一层。
+
+| 动作 | 机械后果 | 拒绝码（exit 1） |
+| --- | --- | --- |
+| `merge(ids, content, evidence)` | 新建 1 条 active 单元；成员置 `deprecated` + `superseded_by=新id`；`merge_formed` 事件里写**拆分清单**（每个成员的 id/revision/state/slot/digest/superseded_by/track/scope_key）。`evidence` 必填（存储层与 CLI 都拒空） | `merge_needs_two_units` / `merge_target_not_active` / `merge_scope_mismatch`（scope_key 必须相同）/ `merge_target_in_open_conflict` / `merge_target_is_merged`（只支持一层）/ `merge_duplicate_content`（同 scope 已有同 digest 的 active）/ `slot_occupied` / `sensitive_content_refused` |
+| `split(id)` | 按清单把成员恢复成合并前状态（active、`superseded_by=NULL`），合并单元转 `archived`；先校验**成员集合 == 清单**、revision/digest/track/scope 未漂移、槽位未被他人占用，任一不符整组拒绝；`merge_split` 事件记录 `merge_event_id` | `not_a_merged_unit` / `merged_unit_not_active` / `member_state_drift` / `member_revision_drift` / `member_scope_drift` / `member_track_drift` / `split_member_set_mismatch` / `split_manifest_invalid` / `slot_occupied_after_merge` / `split_manifest_empty` |
+| `erase(id, reason, --yes)` | 先取写锁；物理删除 `units`（revisions 走 FK 级联）、按 `unit_id` 删 `units_fts` 行与 `cjk_bigrams`；**按字段**脱敏 `content/excerpt/text`（保留 `conflict_id` 等结构），并对 `conflict_escalated` 按 digest/existing_id 关联同一段正文；删除后重算三处投影，任一非 0 即抛错回滚；插入 `erase` 事件作为审计锚点 | `erase_has_successor`（有别的单元指向它）/ `erase_merge_member`（仍是 active 合并的成员 ⇒ 先 split）/ `erase_open_conflict` / `erase_incomplete`（删除行数≠1 或投影残留）；**CLI 缺 `--yes` 是 exit 2**（请求未被授权，还没碰库） |
+
+- **为什么 merge 不改写成员**：改写会让 `split` 无法逐字段还原；保留成员行、只动
+  `state/superseded_by`，`split` 就是一次状态恢复（测试逐字段比对 content/revision/scope/slot）。
+- **为什么清单放事件里**：`events` 是 append-only 的既有审计面，不引入第二张真值表。
+  `split` 取该单元**最新**一条 `merge_formed`；**只支持一层合并**（再合并会被
+  `merge_target_is_merged` 拒绝——嵌套会让拆分顺序影响结果，不假装支持）。
+- **写锁**：三个动作在第一次读之前 `BEGIN IMMEDIATE`（`transaction()` 本身不显式开事务，
+  否则"读成员 → 校验 → 写"之间另一个连接可以插进来；2026-11-29 双连接实测过）。
+- **erase 回执**的 `residual_copies` 是合同的一部分：加密异地备份、别的单元自己的正文、
+  导出的 markdown 语料都不在这个库里，回执必须点名，不能声称"到处都没了"。
+  注意：**本库内**引用被擦正文的事件会被按字段脱敏，所以"库内事件"不再算残留。
+- **未做**：复审队列的 `plan_id` 绑定、`merge` 候选聚类、`erase` 的跨投影对账（bundle/导出）。
+  它们属于清理计划器，不在存储层伪造。
+
+测试：`tests/unit/test_ledger_lifecycle.py`（20 例）。负向控制覆盖：跨 scope、非 active、开放冲突、
+敏感正文、重复正文、二次 split、成员状态/修订/槽位漂移、成员集合不符、有后继 erase、缺 `--yes`、
+缺 `--evidence`、dry-run 零写入、带空格 id、以及"擦除后冲突提案不可重放"。

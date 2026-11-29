@@ -679,6 +679,393 @@ class Ledger:
         )
         return {"id": unit_id, "state": "archived", "changed": True, "from_state": row.state}
 
+    # ------------------------------------------------------------- lifecycle
+    #
+    # B5 (`memory-hygiene-and-consolidation.md` §5): merge / split / erase are the
+    # three actions the ledger was missing. The rules implemented here are the
+    # mechanical half of that contract:
+    #
+    # * ``merge`` never rewrites a member. It creates one new unit, deprecates the
+    #   members with ``superseded_by``, and writes the **split manifest** (each
+    #   member's id/revision/state/slot/digest) into the event itself. ``split``
+    #   therefore restores by state, not by re-inserting text.
+    # * ``erase`` is the only irreversible action, so it refuses whenever removing
+    #   the row would orphan an edge (a successor, an active merge group, an open
+    #   conflict) and returns a receipt that counts what is left and names what it
+    #   cannot reach (backups, other units' events).
+
+    def _begin_write(self) -> None:
+        """Take the write lock before the first read in a read-then-write action.
+
+        ``transaction()`` commits but does not open a transaction; SQLite defers it
+        to the first DML. A ``split`` that reads members, waits, and only then writes
+        would therefore validate against a snapshot another connection can change
+        (measured with two connections, 2026-11-29). ``BEGIN IMMEDIATE`` closes that
+        window; inside an existing transaction it is already held.
+        """
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN IMMEDIATE")
+
+    def merge(
+        self,
+        unit_ids: Sequence[str],
+        content: str,
+        *,
+        evidence: str | None = None,
+        slot: str | None = None,
+        claim_status: str | None = None,
+        actor: str = "cli",
+    ) -> dict[str, Any]:
+        """Merge ≥2 active units in one scope into a new unit, keeping a split manifest."""
+        self._begin_write()
+        if not str(evidence or "").strip():
+            raise ValueError("merge_evidence_required")
+        if not isinstance(unit_ids, (list, tuple)):
+            raise ValueError("unit_ids_required")
+        ids: list[str] = []
+        for raw in unit_ids:
+            uid = str(raw or "").strip()
+            if not uid:
+                raise ValueError("unit_ids_required")
+            if uid not in ids:
+                ids.append(uid)
+        if len(ids) < 2:
+            raise LedgerRefusedError("merge_needs_two_units", ids=ids)
+        rows = [self._require_unit(uid) for uid in ids]
+        for row in rows:
+            if row.state != "active":
+                raise LedgerRefusedError("merge_target_not_active", id=row.id, state=row.state)
+        scopes = sorted({row.scope_key for row in rows})
+        if len(scopes) != 1:
+            # Merging across tracks/projects/days would silently move facts between
+            # scopes; that is a relocate decision, not a merge.
+            raise LedgerRefusedError("merge_scope_mismatch", scopes=scopes)
+        open_conflicts = self.list_conflicts()["open"]
+        for row in rows:
+            for conflict in open_conflicts:
+                if conflict.get("existing_id") == row.id:
+                    raise LedgerRefusedError("merge_target_in_open_conflict", id=row.id)
+                # An escalation does not always name its holder (the decision carries
+                # only the scope), so the slot is the second honest join key.
+                if (row.slot and conflict.get("slot") == row.slot
+                        and conflict.get("scope_key") == row.scope_key):
+                    raise LedgerRefusedError(
+                        "merge_target_in_open_conflict", id=row.id, slot=row.slot,
+                        conflict_id=conflict.get("conflict_id"),
+                    )
+            merged_before = self.conn.execute(
+                "SELECT 1 FROM events WHERE kind='merge_formed' AND unit_id=? LIMIT 1",
+                (row.id,),
+            ).fetchone()
+            if merged_before:
+                # One level of merging is supported (and documented as such). Allow
+                # nesting would make split order-dependent; refusing here names the
+                # real reason instead of the generic successor error.
+                raise LedgerRefusedError(
+                    "merge_target_is_merged", id=row.id,
+                    hint="split the earlier merge first; nesting is not supported",
+                )
+
+        text = canonical_content(content)
+        digest = content_digest(text)
+        sensitive = admission.matched_sensitive_pattern(text)
+        if sensitive:
+            # `add` refuses these through admission; merge must not become the back
+            # door that writes a secret simply because it arrived as a merge.
+            raise LedgerRefusedError(
+                "sensitive_content_refused", pattern=sensitive,
+                hint="remove the secret before merging",
+            )
+        now = utc_now()
+        merged_id = _new_id("unit")
+        first = rows[0]
+        duplicate = self.conn.execute(
+            _LATEST_REVISION_SQL
+            + "WHERE u.scope_key=? AND u.state='active' AND r.digest=? LIMIT 1",
+            (first.scope_key, digest),
+        ).fetchone()
+        if duplicate is not None:
+            # A direct INSERT would bypass the add-path dedupe and put two active
+            # units with identical text in one scope.
+            raise LedgerRefusedError(
+                "merge_duplicate_content", existing=duplicate["id"],
+                hint="the merged text already exists; merge into that unit instead",
+            )
+        clean_slot = _clean(slot)
+        if clean_slot:
+            occupied = [
+                row for row in self._scope_actives(first.scope_key)
+                if row.slot == clean_slot and row.id not in ids
+            ]
+            if occupied:
+                raise LedgerRefusedError(
+                    "slot_occupied", slot=clean_slot, holder=occupied[0].id,
+                    hint="merge into that slot only after superseding its holder",
+                )
+        self.conn.execute(
+            "INSERT INTO units (id, track, project, branch_scope, scope_key, state, slot, "
+            "superseded_by, created_at, updated_at, day, origin, origin_key) "
+            "VALUES (?,?,?,?,?,'active',?,NULL,?,?,?,'cli',NULL)",
+            (merged_id, first.track, first.project, first.branch, first.scope_key,
+             clean_slot, now, now, first.day),
+        )
+        revision_id = self._insert_revision(merged_id, 1, text, digest, claim_status, now)
+        self._index_unit(merged_id, text)
+        members: list[dict[str, Any]] = []
+        for row in rows:
+            self.conn.execute(
+                "UPDATE units SET state='deprecated', superseded_by=?, updated_at=? WHERE id=?",
+                (merged_id, now, row.id),
+            )
+            members.append({
+                "id": row.id,
+                "revision": row.revision,
+                "state": row.state,
+                "slot": row.slot,
+                "digest": row.digest,
+                "superseded_by": row.superseded_by,
+                "track": row.track,
+                "scope_key": row.scope_key,
+            })
+        self._event(
+            "merge_formed", merged_id, revision_id, actor, now,
+            {"merged_unit": merged_id, "members": members, "evidence": evidence,
+             "scope_key": first.scope_key, "slot": clean_slot},
+        )
+        return {
+            "id": merged_id,
+            "merged_from": [member["id"] for member in members],
+            "revision": 1,
+            "digest": digest,
+            "slot": clean_slot,
+        }
+
+    def split(self, merged_id: str, *, reason: str | None = None, actor: str = "cli") -> dict[str, Any]:
+        """Undo a merge from its own manifest: members become active, the merge is archived."""
+        self._begin_write()
+        row = self._require_unit(merged_id)
+        uid = row.id
+        event = self.conn.execute(
+            "SELECT id, payload_json FROM events "
+            "WHERE kind='merge_formed' AND unit_id=? ORDER BY id DESC LIMIT 1",
+            (uid,),
+        ).fetchone()
+        if event is None:
+            raise LedgerRefusedError("not_a_merged_unit", id=uid)
+        if row.state != "active":
+            raise LedgerRefusedError("merged_unit_not_active", id=uid, state=row.state)
+        payload = json.loads(event["payload_json"] or "{}")
+        members = payload.get("members") or []
+        if not members:
+            raise LedgerRefusedError("split_manifest_empty", id=uid)
+        manifest_ids = [str(member.get("id") or "") for member in members]
+        if "" in manifest_ids or len(set(manifest_ids)) != len(manifest_ids):
+            raise LedgerRefusedError("split_manifest_invalid", id=uid)
+        actual = {
+            str(row["id"]) for row in self.conn.execute(
+                "SELECT id FROM units WHERE superseded_by=?", (uid,)
+            )
+        }
+        if actual != set(manifest_ids):
+            # A missing/extra member means the manifest no longer describes reality;
+            # restoring a subset would leave a member orphaned under a dead merge.
+            raise LedgerRefusedError(
+                "split_member_set_mismatch", id=uid,
+                manifest=sorted(manifest_ids), actual=sorted(actual),
+            )
+        # Validate the whole manifest before changing anything: a half-restored merge
+        # is worse than a refused split.
+        for member in members:
+            current = self._require_unit(str(member.get("id") or ""))
+            if current.state != "deprecated" or current.superseded_by != uid:
+                raise LedgerRefusedError(
+                    "member_state_drift", id=current.id, state=current.state,
+                    superseded_by=current.superseded_by,
+                    hint="a member changed after the merge; resolve that edit first",
+                )
+            if current.revision != int(member.get("revision") or -1) or \
+                    current.digest != member.get("digest"):
+                raise LedgerRefusedError(
+                    "member_revision_drift", id=current.id,
+                    manifest_revision=member.get("revision"), revision=current.revision,
+                    hint="the member gained a revision after the merge",
+                )
+            if member.get("scope_key") and current.scope_key != member["scope_key"]:
+                raise LedgerRefusedError("member_scope_drift", id=current.id)
+            if member.get("track") and current.track != member["track"]:
+                raise LedgerRefusedError("member_track_drift", id=current.id)
+        now = utc_now()
+        # Restoring a slot that someone took while the merge held it would create two
+        # active units in one slot. Refuse before touching anything.
+        for member in members:
+            current = self._require_unit(str(member["id"]))
+            if not current.slot:
+                continue
+            holders = self.conn.execute(
+                "SELECT id FROM units WHERE scope_key=? AND slot=? AND state='active'",
+                (current.scope_key, current.slot),
+            ).fetchall()
+            for holder in holders:
+                if str(holder["id"]) not in set(manifest_ids) and str(holder["id"]) != uid:
+                    raise LedgerRefusedError(
+                        "slot_occupied_after_merge", id=current.id, slot=current.slot,
+                        holder=str(holder["id"]),
+                    )
+        restored: list[str] = []
+        for member in members:
+            self.conn.execute(
+                "UPDATE units SET state=?, superseded_by=?, updated_at=? WHERE id=?",
+                (member.get("state") or "active", member.get("superseded_by"), now,
+                 member["id"]),
+            )
+            restored.append(str(member["id"]))
+        self.conn.execute(
+            "UPDATE units SET state='archived', updated_at=? WHERE id=?", (now, uid)
+        )
+        self._event(
+            "merge_split", uid, None, actor, now,
+            {"restored": restored, "reason": reason, "merge_event_id": event["id"]},
+        )
+        return {"merged": uid, "restored": restored, "archived": True, "changed": True}
+
+    def erase(self, unit_id: str, *, reason: str, actor: str = "cli") -> dict[str, Any]:
+        """Physically remove one unit and its derived rows, returning a receipt.
+
+        Irreversible by design (the design doc calls it the only non-reversible
+        action). The receipt is honest about the copies this database cannot reach.
+        """
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("erase_reason_required")
+        self._begin_write()
+        row = self._require_unit(unit_id)
+        uid = row.id  # the lookup strips whitespace; every later query uses the row's id
+        if self.conn.execute(
+            "SELECT 1 FROM units WHERE superseded_by=? LIMIT 1", (uid,)
+        ).fetchone():
+            raise LedgerRefusedError(
+                "erase_has_successor", id=uid,
+                hint="split or supersede-detach it first; erasing would orphan the chain",
+            )
+        for event in self.conn.execute(
+            "SELECT id, payload_json FROM events WHERE kind='merge_formed' ORDER BY id DESC"
+        ):
+            payload = json.loads(event["payload_json"] or "{}")
+            if not any(str(m.get("id")) == uid for m in payload.get("members") or []):
+                continue
+            merged_id = str(payload.get("merged_unit") or "")
+            merged = self.get_unit(merged_id) if merged_id else None
+            if merged is not None and merged.state == "active":
+                raise LedgerRefusedError(
+                    "erase_merge_member", id=uid, merged_unit=merged_id,
+                    hint="split the merge first",
+                )
+        open_conflicts = {
+            item.get("existing_id") for item in self.list_conflicts()["open"]
+        }
+        if uid in open_conflicts:
+            raise LedgerRefusedError("erase_open_conflict", id=uid)
+
+        digests = {
+            str(r["digest"]) for r in self.conn.execute(
+                "SELECT digest FROM revisions WHERE unit_id=?", (uid,)
+            )
+        }
+        before = {
+            "revisions": self._count(
+                "SELECT COUNT(*) FROM revisions WHERE unit_id=?", (uid,)
+            ),
+            "fts_rows": self._count(
+                "SELECT COUNT(*) FROM units_fts WHERE unit_id=?", (uid,)
+            ),
+            "bigram_rows": self._count(
+                "SELECT COUNT(*) FROM cjk_bigrams WHERE unit_id=?", (uid,)
+            ),
+            "events": self._count(
+                "SELECT COUNT(*) FROM events WHERE unit_id=?", (uid,)
+            ),
+        }
+        now = utc_now()
+        redacted = self._redact_events_for(uid, digests)
+        self.conn.execute("DELETE FROM units_fts WHERE unit_id=?", (uid,))
+        self.conn.execute("DELETE FROM cjk_bigrams WHERE unit_id=?", (uid,))
+        cursor = self.conn.execute("DELETE FROM units WHERE id=?", (uid,))
+        if int(cursor.rowcount or 0) != 1:
+            raise LedgerRefusedError("erase_incomplete", id=uid, deleted=int(cursor.rowcount or 0))
+        remaining = {
+            "revisions": self._count(
+                "SELECT COUNT(*) FROM revisions WHERE unit_id=?", (uid,)
+            ),
+            "fts_rows": self._count(
+                "SELECT COUNT(*) FROM units_fts WHERE unit_id=?", (uid,)
+            ),
+            "bigram_rows": self._count(
+                "SELECT COUNT(*) FROM cjk_bigrams WHERE unit_id=?", (uid,)
+            ),
+        }
+        if any(int(value) for value in remaining.values()):
+            # A residual projection means the receipt would be false; roll back.
+            raise LedgerRefusedError("erase_incomplete", id=uid, remaining=remaining)
+        receipt = {
+            "receipt_id": _new_id("erase"),
+            "id": uid,
+            "track": row.track,
+            "reason": reason,
+            "removed": before,
+            "redacted_events": redacted,
+            "remaining": remaining,
+            # Naming the unreachable copies is part of the contract: a receipt that
+            # claims "gone everywhere" when encrypted backups still hold it is a lie.
+            "residual_copies": [
+                "encrypted off-host backups keep earlier snapshots until rotation",
+                "other units' own text is not rewritten (it may quote the same words)",
+                "exported markdown corpora outside this database are not touched",
+            ],
+        }
+        self._event("erase", uid, None, actor, now, receipt)
+        return receipt
+
+    def _redact_events_for(self, unit_id: str, digests: set[str]) -> int:
+        """Blank the text-bearing fields of every event that quotes one unit.
+
+        Whole-payload replacement was wrong in two ways (2026-11-29): it dropped the
+        ``conflict_id`` from a ``conflict_resolved`` event, which re-opened the
+        conflict, and it never touched ``conflict_escalated`` events (they carry
+        ``unit_id=NULL``), so their ``content`` could be resolved back into a new
+        unit. So: keep the structure, blank only ``content``/``excerpt``/``text``,
+        and join escalations by digest or by ``existing_id``.
+        """
+        redacted = 0
+        rows = list(self.conn.execute(
+            "SELECT id, kind, unit_id, payload_json FROM events "
+            "WHERE unit_id=? OR kind='conflict_escalated'",
+            (unit_id,),
+        ))
+        for event in rows:
+            try:
+                payload = json.loads(event["payload_json"] or "{}")
+            except json.JSONDecodeError:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            quotes = event["kind"] == "conflict_escalated" and (
+                str(payload.get("existing_id") or "") == unit_id
+                or str(payload.get("digest") or "") in digests
+            )
+            if event["unit_id"] != unit_id and not quotes:
+                continue
+            changed = False
+            for key in ("content", "excerpt", "text"):
+                if payload.get(key):
+                    payload[key] = "[erased]"
+                    changed = True
+            if changed:
+                self.conn.execute(
+                    "UPDATE events SET payload_json=? WHERE id=?",
+                    (json.dumps(payload, ensure_ascii=False, sort_keys=True), event["id"]),
+                )
+                redacted += 1
+        return redacted
+
     # ------------------------------------------------------------------- reads
 
     def list_units(
@@ -1179,7 +1566,7 @@ class Ledger:
         """
         row = self.conn.execute(
             "SELECT actor, payload_json FROM events WHERE unit_id=? "
-            "AND kind IN ('add','import_add') ORDER BY id ASC LIMIT 1",
+            "AND kind IN ('add','import_add','merge_formed') ORDER BY id ASC LIMIT 1",
             (unit_id,),
         ).fetchone()
         if row is None:
@@ -1428,9 +1815,9 @@ class Ledger:
         row = self.conn.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()
         return int(row[0])
 
-    def _count(self, sql: str) -> int:
+    def _count(self, sql: str, params: Sequence[Any] = ()) -> int:
         """Run a scalar count query."""
-        return int(self.conn.execute(sql).fetchone()[0])
+        return int(self.conn.execute(sql, params).fetchone()[0])
 
 
 def _has_any(conn: sqlite3.Connection, sql: str) -> bool:

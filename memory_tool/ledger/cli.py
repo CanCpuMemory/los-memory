@@ -107,6 +107,37 @@ def _register_actions(actions: Any) -> None:
     archive.add_argument("--reason")
     _add_common_arguments(archive)
 
+    merge = actions.add_parser(
+        "merge",
+        help="Merge ≥2 active units in one scope; records a reversible split manifest",
+    )
+    merge.add_argument("ids", nargs="+", help="Unit ids to merge (same track/project/branch/day)")
+    merge.add_argument("--slot", help="Slot for the merged unit (must not be held by a non-member)")
+    merge.add_argument("--evidence", help="Why these units are one fact (recorded on merge_formed)")
+    merge.add_argument("--claim-status")
+    merge.add_argument("--actor", default="cli")
+    _add_content_arguments(merge)
+    _add_common_arguments(merge)
+
+    split = actions.add_parser("split", help="Undo a merge from its split manifest")
+    split.add_argument("--id", required=True, dest="unit_id")
+    split.add_argument("--reason")
+    split.add_argument("--actor", default="cli")
+    _add_common_arguments(split)
+
+    erase = actions.add_parser(
+        "erase",
+        help="Physically erase one unit and return a receipt (irreversible; needs --yes)",
+    )
+    erase.add_argument("--id", required=True, dest="unit_id")
+    erase.add_argument("--reason", required=True)
+    erase.add_argument(
+        "--yes", action="store_true",
+        help="Explicit authorization: without it the command refuses before touching the ledger",
+    )
+    erase.add_argument("--actor", default="owner")
+    _add_common_arguments(erase)
+
     listing = actions.add_parser("list", help="List units with their current revision")
     listing.add_argument("--track", choices=list(TRACKS))
     listing.add_argument("--project")
@@ -257,6 +288,12 @@ def run(args: argparse.Namespace) -> int:
             return _cmd_supersede(args)
         if action == "archive":
             return _cmd_archive(args)
+        if action == "merge":
+            return _cmd_merge(args)
+        if action == "split":
+            return _cmd_split(args)
+        if action == "erase":
+            return _cmd_erase(args)
         if action == "list":
             return _cmd_list(args)
         if action == "expand":
@@ -341,6 +378,44 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         result = ledger.archive(args.unit_id, reason=args.reason)
     line = f"archived {result['id']}" if result["changed"] else f"{result['id']} already archived"
     return _ok(args, "mem archive", result, context, line)
+
+
+def _cmd_merge(args: argparse.Namespace) -> int:
+    if not str(getattr(args, "evidence", "") or "").strip():
+        # The design requires a recorded reason for a merge (B5 §5: owner + human
+        # confirmation). An empty evidence field would make the event silent.
+        return _fail(args, ValueError("merge_evidence_required"), EXIT_UNJUDGEABLE)
+    content = _read_content(args)
+    dry_run = bool(getattr(args, "dry_run", False))
+    with _session(args, write=True, dry_run=dry_run) as (ledger, context):
+        result = ledger.merge(
+            args.ids, content, evidence=args.evidence, slot=args.slot,
+            claim_status=args.claim_status, actor=args.actor,
+        )
+    line = f"merged {len(result['merged_from'])} unit(s) -> {result['id']} (revision 1)"
+    return _ok(args, "mem merge", result, context, line)
+
+
+def _cmd_split(args: argparse.Namespace) -> int:
+    dry_run = bool(getattr(args, "dry_run", False))
+    with _session(args, write=True, dry_run=dry_run) as (ledger, context):
+        result = ledger.split(args.unit_id, reason=args.reason, actor=args.actor)
+    line = f"split {result['merged']} -> restored {', '.join(result['restored'])}"
+    return _ok(args, "mem split", result, context, line)
+
+
+def _cmd_erase(args: argparse.Namespace) -> int:
+    if not getattr(args, "yes", False):
+        # Bad request, not a state refusal: nothing was opened, so exit 2 is the
+        # honest class ("cannot judge" a request that was never authorized).
+        return _fail(args, ValueError("erase_requires_confirmation"), EXIT_UNJUDGEABLE)
+    dry_run = bool(getattr(args, "dry_run", False))
+    with _session(args, write=True, dry_run=dry_run) as (ledger, context):
+        result = ledger.erase(args.unit_id, reason=args.reason, actor=args.actor)
+    line = (f"erased {result['id']} (receipt {result['receipt_id']}); "
+            f"remaining revisions={result['remaining']['revisions']} "
+            f"fts={result['remaining']['fts_rows']} bigrams={result['remaining']['bigram_rows']}")
+    return _ok(args, "mem erase", result, context, line)
 
 
 def _cmd_conflicts(args: argparse.Namespace) -> int:

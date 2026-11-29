@@ -130,6 +130,20 @@ This document records the current, implemented state of `los-memory`.
   runtime. The cutover from `dsh-memory-evolve` happened on **2026-11-18** and was recorded on
   2026-11-29 (it was not documented at the time). Design, contract rulings and samples:
   `docs/design/m1-writable-ledger.md`.
+- **Lifecycle actions are stored, not just deleted** (2026-11-29, B5 storage half): `mem merge`
+  creates one unit and deprecates its members with a **split manifest** in the `merge_formed`
+  event (each member's id/revision/state/slot/digest); `mem split` restores from that manifest
+  field-for-field (member rows are never rewritten, only their state changes); `mem erase`
+  physically removes the unit, its revisions, `units_fts` row and `cjk_bigrams`, redacts the
+  events that quoted it, and returns a receipt whose `remaining` counts must be zero and whose
+  `residual_copies` names the copies this database cannot reach (encrypted backups, other
+  units' events, exported corpora). Refusals are real negatives: `merge_scope_mismatch`,
+  `merge_target_in_open_conflict`, `member_state_drift`, `erase_has_successor`,
+  `erase_merge_member`, and a CLI erase without `--yes` is exit 2 (bad request, nothing opened).
+  Refusals are validated before any write, and a split refuses if a member's state/revision/
+  digest/slot drifted. Erase redacts only the text-bearing fields (keeping `conflict_id`, so a
+  resolved conflict cannot be re-opened or replayed) and verifies zero residual rows or rolls
+  back. 20 tests: `tests/unit/test_ledger_lifecycle.py`.
 
 ## Cutover to the ledger (recorded 2026-11-29)
 

@@ -192,6 +192,12 @@ Nowledge 有 40+ 子命令，替代不等于逐个复刻。**必需**：写入�
 > [2026-11-03-memory-hygiene-baseline.md](../reports/2026-11-03-memory-hygiene-baseline.md)。
 > 本批次与那份方案是"批次 × 详细设计"的关系，验收句子仍以本节为准。
 
+> **进展（2026-11-29，存储层已落地一半）**：`mem merge` / `mem split` / `mem erase` 已实现——
+> merge 写入拆分清单（事件里逐成员 id/revision/state/slot/digest），split 按清单**逐字段还原**，
+> erase 物理删除 + 回执（列出剩余投影与不可达副本），并拒绝"有后继 / 仍是 active 合并成员 /
+> 开放冲突"的擦除，且 erase 会按字段脱敏冲突提案（保留 conflict_id，二次 resolve 为 no-op）。测试 `tests/unit/test_ledger_lifecycle.py` 20 例（负向覆盖跨 scope/非 active/开放冲突/敏感正文/重复正文/成员与槽位漂移/二次 split/有后继 erase/缺 --yes/缺 --evidence）。
+> **未做**：复审队列的 `plan_id` 绑定、merge 候选聚类、erase 的跨投影对账——它们归清理计划器。
+
 - **目的**：把"删或留"升级为"可逆、可审计、可回读"的生命周期，这是 Nowledge 与 los-memory 差距最大的一条**语义**能力。
 - **依赖**：B3。
 - **交付**：`archive`（默认召回隐藏，按 id 可读）、`deprecate`、`supersede`（版本链）、`merge`（带证据且可 `split` 还原）、review 队列（矛盾/重复候选，人工确认后应用）。
