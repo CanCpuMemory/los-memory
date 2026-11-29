@@ -695,11 +695,11 @@ def _cmd_bundle(args: argparse.Namespace) -> int:
                     raw = fh.read()
         except OSError as exc:
             raise LedgerUnavailableError(
-                "bundle_unreadable", path=path, hint=str(exc))
+                "bundle_unreadable", path=path, hint=str(exc)) from exc
         try:
             previous = json.loads(raw)
         except json.JSONDecodeError:
-            raise ValueError("bundle_not_json")
+            raise ValueError("bundle_not_json") from None
         # `mem bundle > f.json` writes the standard envelope; accept both the
         # envelope and the bare payload so the command can check its own output.
         if (isinstance(previous, dict) and previous.get("command") == "mem bundle"
