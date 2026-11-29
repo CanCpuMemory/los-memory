@@ -192,6 +192,18 @@ This document records the current, implemented state of `los-memory`.
   stale / 2 cannot judge). The key records `principal` but the ledger has no privacy column yet,
   so the payload always reports `degraded: ["principal_not_enforced"]`. 21 tests:
   `tests/unit/test_ledger_bundle.py`.
+- **Handoff (B4 second layer, 2026-11-29)**: `mem handoff --from-file` takes an authored record
+  (goal, completed claims with evidence ids, remaining, failures, constraints, source threads,
+  code revision) and resolves every cited unit to a `revision_id/revision/digest`. A claim is
+  `verified` only when it cites at least one unit and **all** cited units are active with matching
+  revisions; otherwise it is `unverified` (`no_evidence` / `missing_evidence`) and rendered in a
+  separate low-confidence section. `--check` re-resolves the evidence (`ok/changed/retired/
+  missing/corrupt`, including "revision_id belongs to another unit"), re-derives claim statuses,
+  re-runs `git rev-parse` for the code revision (`ok` / `missing` = stale / `unverified` = degraded
+  only), compares a `generation_key` over the claims, prose fields, evidence revisions and code
+  reference, and re-renders. Text output is markdown; `--check` accepts JSON or the CLI envelope.
+  There is no signature: the key detects drift, not authorship. 21 tests:
+  `tests/unit/test_ledger_handoff.py`.
 - **Still open**: the desktop-profile memory surface, a write path for clients that still use
   Nowledge, and the B2–B6 gaps (semantic recall, summarization/handoff, read switch).
 

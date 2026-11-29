@@ -242,6 +242,16 @@ def _register_actions(actions: Any) -> None:
     )
     _add_common_arguments(bundle)
 
+    handoff = actions.add_parser(
+        "handoff",
+        help="Build or check a continuation handoff whose claims resolve to revisions",
+    )
+    handoff.add_argument("--from-file", metavar="FILE",
+                         help="Handoff input JSON ('-' = stdin)")
+    handoff.add_argument("--check", metavar="FILE",
+                         help="Validate a saved handoff ('-' = stdin) instead of building one")
+    _add_common_arguments(handoff)
+
     exporter = actions.add_parser(
         "export-evolve",
         help="Reverse export: write ledger units back into an evolve markdown corpus "
@@ -336,6 +346,8 @@ def run(args: argparse.Namespace) -> int:
             return _cmd_snapshot(args)
         if action == "bundle":
             return _cmd_bundle(args)
+        if action == "handoff":
+            return _cmd_handoff(args)
         if action == "conflicts":
             return _cmd_conflicts(args)
         if action == "resolve":
@@ -680,6 +692,48 @@ def _cmd_snapshot(args: argparse.Namespace) -> int:
         return EXIT_OK
     print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
     return EXIT_OK
+
+
+def _cmd_handoff(args: argparse.Namespace) -> int:
+    from .handoff import build_handoff, check_handoff
+
+    from_file = getattr(args, "from_file", None)
+    check = getattr(args, "check", None)
+    if from_file and check:
+        raise ValueError("handoff_input_conflict")
+    source = check or from_file
+    if not source:
+        raise ValueError("handoff_input_required")
+    try:
+        if source == "-":
+            raw = sys.stdin.read()
+        else:
+            with open(os.path.expanduser(str(source)), encoding="utf-8") as fh:
+                raw = fh.read()
+    except OSError as exc:
+        raise LedgerUnavailableError(
+            "handoff_unreadable", path=str(source), hint=str(exc)) from exc
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        raise ValueError("handoff_not_json") from None
+    if (isinstance(payload, dict) and payload.get("command") == "mem handoff"
+            and isinstance(payload.get("data"), dict)):
+        payload = payload["data"]
+    with _session(args, write=False) as (ledger, context):
+        if check:
+            result = check_handoff(ledger, payload)
+        else:
+            result = build_handoff(ledger, payload)
+    if check:
+        counts = result["counts"]
+        text = (f"handoff {'valid' if result['valid'] else 'stale'}: "
+                f"ok={counts.get('ok', 0)} changed={counts.get('changed', 0)} "
+                f"retired={counts.get('retired', 0)} missing={counts.get('missing', 0)} "
+                f"reasons={','.join(result['reasons']) or '-'}")
+        code = EXIT_OK if result["valid"] else EXIT_REFUSED
+        return _ok(args, "mem handoff", result, context, text, exit_code=code)
+    return _ok(args, "mem handoff", result, context, result["rendered"])
 
 
 def _cmd_bundle(args: argparse.Namespace) -> int:

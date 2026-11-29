@@ -180,9 +180,10 @@ Nowledge 有 40+ 子命令，替代不等于逐个复刻。**必需**：写入�
 > **进展（2026-11-29，读面已落地）**：`mem bundle` 提供有界、逐条可回查 revision、
 > 带 `generation_key` 的上下文包（默认 2,000 / 硬上限 6,000 token，计费=渲染行；JSON 的 id 列表
 > 另有上限），`mem bundle --check FILE` 把旧 source 分类为 ok/changed/retired/missing 并判 stale。
-> 21 例测试。
-> 设计见 `m1-writable-ledger.md` §10。**未做**：LLM 总结生成器、handoff 结构、
-> 定时/变更触发、20 组续接任务验收。
+> 21 例测试。**handoff 也已落地**：`mem handoff --from-file` 解析每条证据到 revision、把无证据/证据缺失
+> 的结论降级到「待验证」，`--check` 重解析证据与代码 revision（ok/missing/unverified）并重算键；
+> 21 例测试。设计见 `m1-writable-ledger.md` §10–§11。
+> **未做**：LLM 总结生成器、定时/变更触发、20 组续接任务验收（handoff 结构已落地）。
 
 - **目的**：替代 Nowledge 的**最硬一条**——它每天生成焦点面并把结论带来源地注入会话（本会话注入的 `Focus Areas / Briefing` 就是该产物）。
 - **依赖**：B3（要有规范 revision 才能引用）。
