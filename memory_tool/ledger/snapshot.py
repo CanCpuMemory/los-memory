@@ -207,17 +207,26 @@ def _render_track(rows: list[Any], options: SnapshotOptions) -> dict[str, Any]:
         else "summary"
     )
 
-    entries: list[dict[str, Any]] = []
+    # A cap must drop the OLDEST entries, not the newest. Rows arrive oldest-first
+    # (`store.list_units` default), so selecting in that order truncated the most
+    # recent memories first — the opposite of what an injected surface needs.
+    # Measured 2026-12-01: `--max-entries 5` on the live ledger kept only the five
+    # 2026-11-13 rows and dropped 470 newer ones. Select newest-first, then restore
+    # the ascending emission order, so a snapshot that does not truncate is
+    # byte-identical to the previous behaviour.
+    selected: list[dict[str, Any]] = []
     emitted = 0
-    for row in rows:
-        if len(entries) >= options.max_entries:
+    for row in reversed(rows):
+        if len(selected) >= options.max_entries:
             break
         summary = parse_entry(row.content).summary_text(options.summary_chars)
         cost = emitted_cost(mode, row.id, summary, len(row.content))
-        if entries and emitted + cost > options.max_chars:
+        if selected and emitted + cost > options.max_chars:
             break
-        entries.append({"id": row.id, "summary": summary, "content_len": len(row.content)})
+        selected.append({"id": row.id, "summary": summary, "content_len": len(row.content)})
         emitted += cost
+    selected.reverse()
+    entries = selected
     return {
         "mode": mode,
         "count": total,

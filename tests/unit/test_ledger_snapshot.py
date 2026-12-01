@@ -206,6 +206,28 @@ def test_truncation_counts_add_up(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_a_cap_keeps_the_newest_entries(tmp_path: Path) -> None:
+    """Caps must drop the oldest entries, not the newest.
+
+    Live measurement 2026-12-01: with ``--max-entries 5`` the snapshot kept five
+    2026-11-13 rows and dropped 470 newer ones — the injected surface would have
+    lost every recent fact while still looking complete. Selection is newest-first
+    and emission stays ascending, so untruncated output is byte-identical.
+    """
+    from types import SimpleNamespace
+
+    from memory_tool.ledger.snapshot import _render_track
+
+    rows = [SimpleNamespace(id=f"unit_{index:012d}", content=f"条目 {index} " + "x" * 30)
+            for index in range(5)]
+
+    bucket = _render_track(rows, options(tmp_path, max_entries=2))
+
+    assert [entry["id"] for entry in bucket["entries"]] == [
+        "unit_000000000003", "unit_000000000004"]
+    assert bucket["truncated"] == 3
+
+
 def test_mode_boundary_is_inclusive_on_both_thresholds(tmp_path: Path) -> None:
     """``full`` only while BOTH the entry count and the character total fit."""
     conn, ledger = open_ledger(tmp_path / "s.sqlite3")

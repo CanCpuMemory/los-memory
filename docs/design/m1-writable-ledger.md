@@ -83,7 +83,7 @@ units_fts(trigram) / cjk_bigrams(term, unit_id)              -- 派生，可重�
  "degraded":[]}
 ```
 
-- `count` = 该轨活跃条目**自然条数**；`truncated` = 因 `--max-entries`/`--max-chars` 被裁掉的条数，恒有 `count - truncated == len(entries)`。裁的是**尾部**（保留语料顺序，便于与 evolve 快照逐段 diff）。
+- `count` = 该轨活跃条目**自然条数**；`truncated` = 因 `--max-entries`/`--max-chars` 被裁掉的条数，恒有 `count - truncated == len(entries)`。**裁的是最旧的条目**：选择按"新→旧"进行，发射仍按"旧→新"，所以未触发裁切的 payload 与旧行为逐字节一致（2026-12-01 修正；旧实现按"旧→新"选择，`--max-entries 5` 在现网只保留 2026-11-13 的五条、丢掉 470 条更新的——"保留尾部便于与 evolve 逐段 diff"这条理由随 evolve 于 2026-11-29 卸载而失效）。
 - `mode` = **判定结果**：仅当"条目数 ≤ `--full-threshold-entries` **且** 总字符（按**正文**）≤ `--full-threshold-chars`"才 `full`（边界含等号）。它**不改变**裁切行为（裁切只由 `--max-*` 决定），由渲染方决定怎么呈现。
 - **`--max-chars` 计的是"实际发射的字符"，不是"存储的正文字符"**：`summary` 模式每条按 `len(summary) + len(id) + "- [id] " 前缀` 计；`full` 模式才按正文长度计（同一函数分支）。**计费对象必须等于发射对象**——2026-11-13 这里出过一个静默丢条缺陷（旧实现一律按正文计费：340 条摘要只发 32.7k 字符，却被 340 条正文约 1MB 判超限，`truncated=130`），已修并配 3 条负向测试（把旧实现放回去前两条必红）。**只丢整条、不留半条摘要**；单条自身超过 `max_chars` 且轨道非空时仍发射 1 条（短答优于空轨），差额计入 `truncated`。
 - 默认 caps 已按现网尺度校准：`--max-entries 500`、`--max-chars 120000`（`summary_chars` 160）。实测见 §8：memory 340 条摘要 ≈ 5.3 万字符、key 451 条约 5.7 万 ⇒ 默认下**三轨零截断**，余量约 1.8 倍。
