@@ -206,6 +206,36 @@ def test_search_finds_two_character_cjk_terms(
     assert out["data"]["meta"]["paths"]["网关"] == "bigram"
 
 
+def test_search_records_one_tap_event(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """B6's evidence: a real query is one event, and a retry is not a second one."""
+    db = tmp_path / "s.sqlite3"
+    seed(db)
+    assert invoke(["search", "网关"], db) == cli.EXIT_OK
+    tap_rows = (tmp_path / "query-tap.jsonl").read_text().splitlines()
+    assert len(tap_rows) == 1
+    event = json.loads(tap_rows[0])
+    assert event["source"] == "cli"
+    assert event["form"] == "short_cjk"
+    assert event["hits"] == 1
+    assert event["mode"] == "index+filter"
+
+    assert invoke(["search", "网关"], db) == cli.EXIT_OK
+    assert len((tmp_path / "query-tap.jsonl").read_text().splitlines()) == 1
+
+
+def test_search_source_flag_marks_the_caller(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "s.sqlite3"
+    seed(db)
+    assert invoke(["search", "网关", "--source", "dsh"], db) == cli.EXIT_OK
+
+    event = json.loads((tmp_path / "query-tap.jsonl").read_text().splitlines()[0])
+    assert event["source"] == "dsh"
+
+
 def test_archive_then_list_and_expand(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

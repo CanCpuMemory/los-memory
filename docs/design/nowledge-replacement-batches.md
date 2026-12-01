@@ -231,6 +231,15 @@ Nowledge 有 40+ 子命令，替代不等于逐个复刻。**必需**：写入�
 
 ### B6 读路径切换（旁路 → 主读，M）
 
+> **进展（2026-12-01，采集面已接）**：`mem search` 现在把每条真实查询写成一行
+> `query-tap.jsonl`（`memory_tool/ledger/tap.py`；同一 `(source, query)` 5 分钟内去重、8 MiB
+> 封顶、0600、凭据形状脱敏、`LOS_MEMORY_QUERY_TAP=off` 可关），
+> `scripts/b6_query_forms.py` 按形态/来源报"距 30 的缺口"（0 达标 / 1 仍缺 / 2 判不了）。
+> DSH 工具与 OS 接缝分别以 `dsh` / `os-seams` 标记来源，CLI 直连记 `cli`——**来源必须分开看**，
+> 否则 CLI 探针攒出的 30 条会冒充 DSH 的真实查询。
+> **未做**：tap 与 `compare-pending` 的异步对照尚未接（需要 M3 侧 drain 读 M1 的 tap 再问主库），
+> 以及人类抽检 ≥20 条。
+
 - **目的**：让新库承担主读，Nowledge 降为 fallback / 对照。
 - **依赖**：B2、B4、B5（B4 与 B5 可并行）。
 - **交付**：客户端按查询形态路由；`compare` 台账按形态累计；抽检清单。

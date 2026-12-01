@@ -159,6 +159,10 @@ def _register_actions(actions: Any) -> None:
     search.add_argument("--limit", type=int, default=10)
     search.add_argument("--include-archived", action="store_true")
     search.add_argument("--rebuild-index", action="store_true")
+    # Who asked. Defaults to $LOS_MEMORY_SOURCE or "cli"; the DSH tool sets the
+    # env var, so a host plugin does not have to thread a flag through every call.
+    search.add_argument("--source", default=None,
+                        help="caller identity for the query tap (default: env or cli)")
     _add_common_arguments(search)
 
     importer = actions.add_parser(
@@ -558,6 +562,19 @@ def _cmd_search(args: argparse.Namespace) -> int:
         )
         if rebuild is not None:
             data["meta"]["rebuilt"] = rebuild
+        # B6's evidence: one event per real question. Best-effort by design —
+        # `tap.record` swallows its own I/O failures rather than failing a search.
+        from . import tap as query_tap
+
+        query_tap.record(
+            args.query,
+            source=getattr(args, "source", None),
+            db_path=context.get("db"),
+            track=args.track,
+            project=args.project,
+            hits=len(data["results"]),
+            mode=(data.get("meta") or {}).get("mode"),
+        )
     lines = [
         f"{hit['score']:>5}  {hit['track']}/{hit['project'] or '-'}  {hit['id']}  {hit['snippet']}"
         for hit in data["results"]
