@@ -17,8 +17,10 @@ from __future__ import annotations
 import datetime
 import importlib.util
 import json
-from pathlib import Path
+import os
+import sqlite3
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -37,6 +39,11 @@ DECLARED_CODES = {
     "memory_write_path_missing",
     "memory_write_path_stale",
     "memory_write_path_failed",
+    "memory_phase_unknown",
+    "memory_ledger_unreadable",
+    "memory_ledger_empty",
+    "memory_ledger_freshness_unknown",
+    "memory_ledger_idle",
     "local_profile_growth",
 }
 
@@ -59,6 +66,8 @@ def console(tmp_path_factory):
     module.LEDGER = safe / "memory-console-alerts.jsonl"
     module.MEM_SYNC_LOG = safe / "mem-sync.out.log"
     module.DSH_MEMORIES = safe / "memories"
+    module.CUTOVER_MARKER = safe / "cutover.json"
+    module.LEDGER_DB = safe / "service.sqlite3"
     # The imported report module owns the delivery URL and the shadow ledger.
     module.shadow.STATE_DIR = safe
     module.shadow.ALERTS = safe / "alerts.jsonl"
@@ -69,11 +78,15 @@ def console(tmp_path_factory):
 
 def test_fixture_redirects_every_production_path(console):
     """Guard: no test in this file may address the live state directory."""
-    live = Path.home() / ".local/share/los-memory-shadow"
-    for path in (console.STATE_DIR, console.SNAPSHOT, console.LEDGER, console.MEM_SYNC_LOG,
-                 console.DSH_MEMORIES, console.shadow.ALERTS, console.shadow.LEDGER,
-                 console.shadow.ALERT_PUSH_URL):
-        assert live not in Path(path).parents, f"{path} still points into {live}"
+    live = (Path.home() / ".local/share/los-memory-shadow",
+            Path.home() / ".local/share/los-memory",
+            Path.home() / ".dsh/memory-inject")
+    paths = (console.STATE_DIR, console.SNAPSHOT, console.LEDGER, console.MEM_SYNC_LOG,
+             console.DSH_MEMORIES, console.CUTOVER_MARKER, console.LEDGER_DB,
+             console.shadow.ALERTS, console.shadow.LEDGER, console.shadow.ALERT_PUSH_URL)
+    for path in paths:
+        for root in live:
+            assert root not in Path(path).parents, f"{path} still points into {root}"
 
 
 def healthy_state(console, **overrides):
@@ -234,6 +247,228 @@ def test_write_path_failure_fires(console):
     assert "failed=3" in alerts[0]["detail"]
 
 
+CUTOVER_EPOCH = "2026-11-18T12:18:38Z"
+
+
+def cutover_write_path(**ledger):
+    """A cutover-phase write path whose ledger is healthy unless overridden."""
+    return {"mode": "cutover", "phase": "cutover", "epoch": CUTOVER_EPOCH,
+            "marker": "/tmp/cutover.json", "retired_path": "/tmp/mem-sync.out.log",
+            "ledger": {"path": "/tmp/service.sqlite3", "exists": True, "readable": True,
+                       "units": 7_135, "age_hours": 49.0,
+                       "last_write_at": "2026-11-30T13:51:59Z", **ledger}}
+
+
+def iso_hours_ago(hours):
+    moment = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def cutover_marker(tmp_path):
+    """The real marker shape: `resolve_phase` rejects anything without schema=1."""
+    marker = tmp_path / "cutover.json"
+    marker.write_text(json.dumps({"schema": 1, "phase": "cutover", "epoch": CUTOVER_EPOCH}))
+    return marker
+
+
+def write_units_db(path, updated_ats, events=()):
+    """Ledger fixture. `events` is (at, actor) so write attribution can be tested."""
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("CREATE TABLE units (id TEXT, updated_at TEXT)")
+        connection.executemany("INSERT INTO units VALUES (?, ?)",
+                               [(f"u{index}", moment) for index, moment in enumerate(updated_ats)])
+        connection.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, at TEXT, actor TEXT)")
+        connection.executemany("INSERT INTO events (at, actor) VALUES (?, ?)", list(events))
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def test_cutover_does_not_demand_hourly_output(console, tmp_path, monkeypatch):
+    """The regression: a 49 h old ledger is normal, not a high alert.
+
+    Before 2026-12-01 the criterion read `mem-sync.out.log`, which the 2026-11-29
+    uninstall stopped writing; every run then reported `memory_write_path_stale`
+    from a path that no longer exists (measured 2026-12-01, 48 h of high alerts).
+    The stale log is still on disk here on purpose: the fix must ignore it, not
+    rely on its removal. The timestamps are relative so the test cannot expire.
+    """
+    db = tmp_path / "service.sqlite3"
+    write_units_db(db, [iso_hours_ago(49)], events=[(iso_hours_ago(49), "cli")])
+    marker = cutover_marker(tmp_path)
+    log = tmp_path / "mem-sync.out.log"
+    log.write_text("{}\n")
+    stale = log.stat().st_mtime - 7 * 24 * 3600
+    os.utime(log, (stale, stale))
+    monkeypatch.setattr(console, "LEDGER_DB", db)
+    monkeypatch.setattr(console, "CUTOVER_MARKER", marker)
+    monkeypatch.setattr(console, "MEM_SYNC_LOG", log)
+
+    state = healthy_state(console)
+    state["write_path"] = console.write_path_state()
+
+    assert state["write_path"]["mode"] == "cutover"
+    assert console.evaluate_alerts(state) == []
+
+
+def test_cutover_ledger_unreadable_fires(console):
+    state = healthy_state(console, write_path=cutover_write_path(
+        readable=False, error="OperationalError: no such table: units"))
+
+    alerts = console.evaluate_alerts(state)
+
+    assert [alert["code"] for alert in alerts] == ["memory_ledger_unreadable"]
+    assert "no such table" in alerts[0]["detail"]
+
+
+def test_cutover_empty_ledger_fires(console):
+    state = healthy_state(console, write_path=cutover_write_path(units=0))
+
+    alerts = console.evaluate_alerts(state)
+
+    assert [alert["code"] for alert in alerts] == ["memory_ledger_empty"]
+
+
+def test_cutover_ledger_idle_is_an_advisory_not_a_high_alert(console):
+    state = healthy_state(console, write_path=cutover_write_path(
+        age_hours=console.LEDGER_IDLE_ADVISORY_DAYS * 24 + 1))
+
+    alerts = console.evaluate_alerts(state)
+
+    assert [alert["code"] for alert in alerts] == ["memory_ledger_idle"]
+    assert alerts[0]["severity"] == "medium"
+
+
+def test_cutover_marker_moves_write_path_state_onto_the_ledger(console, tmp_path, monkeypatch):
+    db = tmp_path / "service.sqlite3"
+    five_hours_ago = iso_hours_ago(5)
+    write_units_db(db, [iso_hours_ago(1), iso_hours_ago(300)],
+                   events=[(five_hours_ago, "cli"), (iso_hours_ago(1), "import:evolve")])
+    monkeypatch.setattr(console, "LEDGER_DB", db)
+    monkeypatch.setattr(console, "CUTOVER_MARKER", cutover_marker(tmp_path))
+
+    state = console.write_path_state()
+
+    ledger = state["ledger"]
+    assert state["mode"] == "cutover"
+    assert state["epoch"] == CUTOVER_EPOCH
+    assert ledger["readable"] is True
+    assert ledger["units"] == 2
+    assert ledger["last_write_at"] == five_hours_ago
+    assert 4.5 < ledger["age_hours"] < 5.5
+    # The unit column is newer (an import touched it) and must not be the criterion.
+    assert ledger["last_unit_update_at"] == iso_hours_ago(1)
+
+
+def test_cutover_idleness_ignores_import_and_archive_bumps(console, tmp_path, monkeypatch):
+    """A fresh `units.updated_at` from the importer must not hide a dead writer."""
+    db = tmp_path / "service.sqlite3"
+    write_units_db(db, [iso_hours_ago(1)],
+                   events=[(iso_hours_ago(1), "import:evolve"),
+                           (iso_hours_ago(24 * (console.LEDGER_IDLE_ADVISORY_DAYS + 1)), "cli")])
+    monkeypatch.setattr(console, "LEDGER_DB", db)
+    monkeypatch.setattr(console, "CUTOVER_MARKER", cutover_marker(tmp_path))
+
+    state = healthy_state(console)
+    state["write_path"] = console.write_path_state()
+
+    assert "memory_ledger_idle" in codes_for(console, state)
+
+
+def test_cutover_naive_timestamp_does_not_raise(console, tmp_path, monkeypatch):
+    """`aware - naive` is a TypeError; one bad row must not abort the whole run."""
+    db = tmp_path / "service.sqlite3"
+    naive = (datetime.datetime.now(datetime.timezone.utc)
+             - datetime.timedelta(hours=5)).strftime("%Y-%m-%d %H:%M:%S")
+    write_units_db(db, [naive], events=[(naive, "cli")])
+    monkeypatch.setattr(console, "LEDGER_DB", db)
+    monkeypatch.setattr(console, "CUTOVER_MARKER", cutover_marker(tmp_path))
+
+    ledger = console.write_path_state()["ledger"]
+
+    assert 4.5 < ledger["age_hours"] < 5.5
+
+
+def test_naive_timestamps_are_read_as_utc(console):
+    """Not as local time: `astimezone` alone would shift a +08:00 host by 8 h."""
+    moment = console._utc_moment("2026-01-01 00:00:00")
+
+    assert moment == datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+def test_cutover_unparsable_timestamp_is_reported_unknown_not_fresh(console, tmp_path, monkeypatch):
+    db = tmp_path / "service.sqlite3"
+    write_units_db(db, [iso_hours_ago(1)], events=[("not-a-time", "cli")])
+    monkeypatch.setattr(console, "LEDGER_DB", db)
+    monkeypatch.setattr(console, "CUTOVER_MARKER", cutover_marker(tmp_path))
+
+    state = healthy_state(console)
+    state["write_path"] = console.write_path_state()
+
+    assert state["write_path"]["ledger"]["age_hours"] is None
+    assert [alert["code"] for alert in console.evaluate_alerts(state)] == [
+        "memory_ledger_freshness_unknown"]
+
+
+def test_cutover_future_timestamp_is_reported_unknown(console):
+    """A clock that disagrees with the database must not read as 'just wrote'."""
+    state = healthy_state(console, write_path=cutover_write_path(age_hours=-3.0))
+
+    assert [alert["code"] for alert in console.evaluate_alerts(state)] == [
+        "memory_ledger_freshness_unknown"]
+
+
+def test_missing_marker_falls_back_to_the_log_criterion(console, tmp_path, monkeypatch):
+    """Rollback is deleting the marker: the old criterion must come back."""
+    log = tmp_path / "mem-sync.out.log"
+    log.write_text("")
+    stale = log.stat().st_mtime - 7 * 3600
+    os.utime(log, (stale, stale))
+    monkeypatch.setattr(console, "CUTOVER_MARKER", tmp_path / "absent.json")
+    monkeypatch.setattr(console, "MEM_SYNC_LOG", log)
+
+    state = console.write_path_state()
+
+    assert "mode" not in state
+    assert state["age_hours"] > console.MAX_WRITE_PATH_AGE_HOURS
+    assert "memory_write_path_stale" in codes_for(
+        console, healthy_state(console, write_path=state))
+
+
+def test_untrusted_marker_reports_unknown_phase(console, tmp_path, monkeypatch):
+    """A half-written marker must not resurrect the retired-log criterion.
+
+    `dual_write_observe.resolve_phase` is the single parser for this fact; it
+    returns `None` for a marker without schema=1. Falling back to the log there
+    would reproduce the 2026-11-29 false red the moment the marker was truncated.
+    """
+    marker = tmp_path / "cutover.json"
+    marker.write_text(json.dumps({"phase": "cutover", "epoch": CUTOVER_EPOCH}))
+    log = tmp_path / "mem-sync.out.log"
+    log.write_text("")
+    stale = log.stat().st_mtime - 7 * 24 * 3600
+    os.utime(log, (stale, stale))
+    monkeypatch.setattr(console, "CUTOVER_MARKER", marker)
+    monkeypatch.setattr(console, "MEM_SYNC_LOG", log)
+
+    state = console.write_path_state()
+
+    assert state["mode"] == "unknown"
+    assert "schema" in state["reason"]
+    assert [alert["code"] for alert in console.evaluate_alerts(
+        healthy_state(console, write_path=state))] == ["memory_phase_unknown"]
+
+
+def test_a_broken_marker_is_not_treated_as_dual_write(console, tmp_path, monkeypatch):
+    marker = tmp_path / "cutover.json"
+    marker.write_text("{not json")
+    monkeypatch.setattr(console, "CUTOVER_MARKER", marker)
+
+    assert console.phase_state()[0] is None
+    assert console.write_path_state()["mode"] == "unknown"
+
+
 def test_local_profile_growth_fires(console):
     state = healthy_state(console, profile_growth={"shared": 18, "codex": 0})
 
@@ -267,6 +502,15 @@ def test_every_declared_code_has_a_firing_test(console):
                                                                    "age_hours": 99.0}))
     fired |= codes_for(console, healthy_state(console, write_path={
         "exists": True, "age_hours": 1.0, "last": {"failed": 1}}))
+    fired |= codes_for(console, healthy_state(console, write_path=cutover_write_path(
+        readable=False, error="OperationalError: no such table: units")))
+    fired |= codes_for(console, healthy_state(console, write_path=cutover_write_path(units=0)))
+    fired |= codes_for(console, healthy_state(console, write_path=cutover_write_path(
+        age_hours=None)))
+    fired |= codes_for(console, healthy_state(console, write_path={
+        "mode": "unknown", "reason": "cutover marker invalid", "marker": "/tmp/cutover.json"}))
+    fired |= codes_for(console, healthy_state(console, write_path=cutover_write_path(
+        age_hours=console.LEDGER_IDLE_ADVISORY_DAYS * 24 + 1)))
     fired |= codes_for(console, healthy_state(console, profile_growth={"shared": 18}))
 
     assert fired == DECLARED_CODES, f"untested or undeclared codes: {fired ^ DECLARED_CODES}"
@@ -361,6 +605,23 @@ def test_render_includes_the_sections_and_the_alerts(console):
     for marker in ("[影子镜像 / M3]", "[主库 / Nowledge]", "[写入路径 / DSH -> 主库]",
                    "[本地 profile", "[阈值判定]", "全部满足"):
         assert marker in text
+
+
+def test_render_shows_the_ledger_in_the_cutover_phase(console):
+    state = healthy_state(console, write_path=cutover_write_path())
+    state["shadow"] = {"total": 1, "active": 1, "sync": {"missing": 0, "errors": [],
+                                                         "tombstones_deferred": 0},
+                       "index_state": "ready", "storage": {}, "probe_verdict": "ok",
+                       "probe_recent_rate": 1.0, "backup_age_hours": 1.0,
+                       "backup_readback_ok": True, "alert_ledger_age_hours": 0.5,
+                       "active_alerts": []}
+
+    text = console.render(state, console.evaluate_alerts(state))
+
+    assert "[写入路径 / cutover：账本]" in text
+    assert "7135 units" in text
+    assert "已退役" in text
+    assert "[写入路径 / DSH -> 主库]" not in text
 
 
 def test_alert_mode_records_an_empty_ledger_row_and_exits_zero(console, monkeypatch, tmp_path):

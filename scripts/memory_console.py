@@ -22,6 +22,14 @@ implementation of "how to read the shadow" is a second thing to drift.
 
 Read-only with respect to memory. The only writes are its own state directory:
 the snapshot file and its alert ledger.
+
+2026-12-01: the write-path surface follows the cutover marker. While DSH still
+wrote through `dsh-memory-evolve` it watched that job's hourly log; the job was
+uninstalled on 2026-11-29 and the criterion, left as it was, reported
+`memory_write_path_stale` for 48 hours about a path that no longer existed. In
+the cutover phase the same question is answered by the ledger: readable, non-empty,
+and — only beyond a two-week budget — idle. Deleting the marker restores the old
+criterion, so a rollback needs no second switch.
 """
 
 from __future__ import annotations
@@ -30,10 +38,10 @@ import argparse
 import datetime
 import json
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -47,6 +55,7 @@ for entry in (str(HERE), str(ROOT)):
     if entry not in sys.path:
         sys.path.insert(0, entry)
 
+import dual_write_observe as observe  # noqa: E402  - one parser for the cutover marker
 import shadow_report as shadow  # noqa: E402  - shares the M3 readers and delivery
 
 STATE_DIR = Path(os.environ.get("MEMORY_CONSOLE_STATE_DIR", shadow.STATE_DIR))
@@ -68,9 +77,23 @@ NMEM = os.environ.get("MEMORY_CONSOLE_NMEM", "nmem")
 # message names itself.
 FEISHU_PUSH = Path(os.environ.get(
     "MEMORY_CONSOLE_FEISHU_PUSH", Path.home() / ".dsh/scripts/feishu-push.sh"))
+# The cutover marker is the same fact `scripts/dual_write_observe.py` reads to
+# pick its phase, and `cutover.json` itself says deleting it returns the observer
+# to the dual-write phase. Reusing it here means the retired write path cannot be
+# monitored as if it still existed, and a rollback restores the old criterion by
+# deleting the same one file — no second switch to remember.
+CUTOVER_MARKER = Path(os.environ.get(
+    "MEMORY_CONSOLE_CUTOVER_MARKER", Path.home() / ".dsh/memory-inject/cutover.json"))
+LEDGER_DB = Path(os.environ.get(
+    "MEMORY_CONSOLE_LEDGER_DB", Path.home() / ".local/share/los-memory/service.sqlite3"))
 
 # Thresholds. Each is a stated budget with a reason, not a tuned guess.
 MAX_WRITE_PATH_AGE_HOURS = 6     # mem-sync-evolve is hourly; two missed runs is silence
+# After cutover, writes are agent-driven (`memory` tool) rather than hourly, so a
+# quiet day is normal and an age threshold would be the false-red this whole
+# script exists to remove. Two weeks of silence is the budget: long enough for a
+# holiday, short enough that a silently broken `memory` tool is still noticed.
+LEDGER_IDLE_ADVISORY_DAYS = 14
 REVIEW_BACKLOG_BUDGET = 500     # the primary's own maintenance backlog, its health field
 REVIEW_EXPIRY_WARN_DAYS = 7     # a pending review that expires gets no second notice
 PROFILE_GROWTH_ALERT_ROWS = 5   # local profiles are legacy: any real growth is unexpected
@@ -167,13 +190,103 @@ def primary_state():
     return state
 
 
-def write_path_state():
-    """The DSH -> Nowledge write path (`mem-sync-evolve.py`, hourly on M1).
+def phase_state():
+    """Which write-path contract applies, from the marker the other monitors use.
 
-    Its stdout is one JSON object per run; nothing has ever read it, so a run
-    that starts failing (or stops happening) is invisible. Failures are counted
-    in-band (`failed`), and staleness is the log's own mtime.
+    Delegated to `scripts/dual_write_observe.resolve_phase` instead of parsing the
+    file again: two readers of one fact drift, and the drift would surface as two
+    monitors disagreeing about the same cutover. Returns ``(phase, marker,
+    reason)`` where ``phase`` is ``dual-write``, ``cutover``, or ``None`` — and
+    ``None`` means the marker **exists but cannot be trusted** (partial write, bad
+    JSON, wrong schema). That case must not fall back to the retired log:
+    falling back is how the 2026-11-29 false red would come back the moment the
+    marker was half-written.
     """
+    return observe.resolve_phase(str(CUTOVER_MARKER))
+
+
+def _utc_moment(value):
+    """Parse a ledger timestamp as UTC, tolerating a missing zone.
+
+    Rows written by the importer carry ``Z``, but one naive value must not abort
+    the run: ``aware - naive`` is a TypeError, and a monitor that crashes on a
+    data defect reports nothing at all. Naive values are read as UTC because every
+    writer in this repo stores UTC.
+    """
+    if not value:
+        return None
+    try:
+        moment = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return moment.astimezone(datetime.timezone.utc)
+
+
+def ledger_state():
+    """The local ledger (`service.sqlite3`) under the cutover phase.
+
+    Read-only, and it answers the question the retired log used to: is there a
+    write path at all. Idleness is measured on `events`, not `units.updated_at`:
+    imports and archives also bump a unit, so the unit column stays "fresh" even
+    after the writer stops. Import events are excluded for the same reason — they
+    mirror a frozen corpus. Age is deliberately *not* an alert on its own:
+    agent-driven memory is written on demand, so only a two-week silence raises
+    an advisory (see LEDGER_IDLE_ADVISORY_DAYS), and an unreadable timestamp is
+    reported as unknown rather than silently treated as fresh.
+    """
+    state = {"path": str(LEDGER_DB), "exists": LEDGER_DB.exists(), "readable": False}
+    if not state["exists"]:
+        return state
+    try:
+        connection = sqlite3.connect(f"file:{LEDGER_DB}?mode=ro", uri=True, timeout=10)
+        try:
+            units = connection.execute("SELECT COUNT(*) FROM units").fetchone()[0]
+            unit_update = connection.execute("SELECT MAX(updated_at) FROM units").fetchone()[0]
+            try:
+                last_write = connection.execute(
+                    "SELECT MAX(at) FROM events WHERE actor NOT LIKE 'import:%'").fetchone()[0]
+            except sqlite3.Error:
+                last_write = None
+        finally:
+            connection.close()
+    except sqlite3.Error as error:
+        state["error"] = f"{type(error).__name__}: {error}"[:120]
+        return state
+    state.update({"readable": True, "units": units, "last_write_at": last_write,
+                  "last_unit_update_at": unit_update, "bytes": LEDGER_DB.stat().st_size,
+                  "age_hours": None})
+    moment = _utc_moment(last_write)
+    if last_write is None:
+        state["age_note"] = "no non-import write events yet"
+    elif moment is None:
+        state["age_error"] = f"unparsable event time: {last_write!r}"
+    else:
+        state["age_hours"] = round(
+            (datetime.datetime.now(datetime.timezone.utc) - moment).total_seconds() / 3600, 2)
+    return state
+
+
+def write_path_state():
+    """Where the DSH write path is, in whichever phase the marker names.
+
+    Dual-write phase: `mem-sync-evolve.py`'s hourly log (the pre-cutover
+    behaviour; this script was its only reader, which is why a silent failure
+    was invisible).
+    Cutover phase (2026-11-18): that job is uninstalled, so the same question is
+    answered by the ledger itself. Reading the uninstalled log here produced a
+    permanent `memory_write_path_stale` high alert from 2026-11-29 to 2026-12-01
+    — a watcher reporting its own outdated criterion as an outage.
+    """
+    phase, marker, reason = phase_state()
+    if phase == observe.PHASE_CUTOVER:
+        return {"mode": "cutover", "phase": phase, "reason": reason,
+                "epoch": (marker or {}).get("epoch"), "marker": str(CUTOVER_MARKER),
+                "retired_path": str(MEM_SYNC_LOG), "ledger": ledger_state()}
+    if phase is None:
+        return {"mode": "unknown", "reason": reason, "marker": str(CUTOVER_MARKER),
+                "retired_path": str(MEM_SYNC_LOG)}
     state = {"path": str(MEM_SYNC_LOG), "exists": MEM_SYNC_LOG.exists()}
     if not MEM_SYNC_LOG.exists():
         return state
@@ -313,6 +426,15 @@ def collect(snapshot=None):
     return state
 
 
+def _freshness_reason(ledger):
+    """Why the write age is unknown, in one short phrase."""
+    if ledger.get("age_error"):
+        return ledger["age_error"]
+    if ledger.get("age_note"):
+        return ledger["age_note"]
+    return "timestamp in the future"
+
+
 def evaluate_alerts(state, now=None):
     """Thresholds for the surfaces the shadow report cannot see.
 
@@ -392,7 +514,36 @@ def evaluate_alerts(state, now=None):
                                      f"growth {health.get('growth_per_day')}/day"})
 
     write_path = state.get("write_path") or {}
-    if not write_path.get("exists"):
+    mode = write_path.get("mode")
+    if mode == "unknown":
+        alerts.append({"code": "memory_phase_unknown", "severity": "high",
+                       "detail": f"the cutover marker {write_path.get('marker')} exists but "
+                                 f"cannot be trusted ({write_path.get('reason')}): the write-path "
+                                 f"criterion cannot be chosen, and falling back to the retired "
+                                 f"log would report a path that no longer exists"})
+    elif mode == "cutover":
+        ledger = write_path.get("ledger") or {}
+        if not ledger.get("readable"):
+            alerts.append({"code": "memory_ledger_unreadable", "severity": "high",
+                           "detail": f"cannot read {ledger.get('path')}: "
+                                     f"{ledger.get('error') or 'missing'}"})
+        elif not ledger.get("units"):
+            alerts.append({"code": "memory_ledger_empty", "severity": "high",
+                           "detail": "the ledger reads cleanly but holds 0 units; the cutover "
+                                     "corpus is gone or pointing at the wrong database"})
+        else:
+            age = ledger.get("age_hours")
+            if age is None or age < 0:
+                alerts.append({"code": "memory_ledger_freshness_unknown", "severity": "medium",
+                               "detail": f"cannot age the last write "
+                                         f"({ledger.get('last_write_at')!r}): "
+                                         f"{_freshness_reason(ledger)}"})
+            elif age > LEDGER_IDLE_ADVISORY_DAYS * 24:
+                alerts.append({"code": "memory_ledger_idle", "severity": "medium",
+                               "detail": f"no ledger write for {age} h "
+                                         f"(advisory budget {LEDGER_IDLE_ADVISORY_DAYS} days): "
+                                         f"agent-driven memory may have stopped writing"})
+    elif not write_path.get("exists"):
         alerts.append({"code": "memory_write_path_missing", "severity": "high",
                        "detail": f"{write_path.get('path')} does not exist"})
     else:
@@ -468,14 +619,36 @@ def render(state, alerts=None):
                          f"{review.get('recommended_action')}  自动处置 {review.get('expires_at')}")
 
     lines.append("")
-    lines.append("[写入路径 / DSH -> 主库]")
-    last = write_path.get("last") or {}
-    lines.append(f"  mem-sync    {write_path.get('age_hours')} h 前  "
-                 f"created {last.get('created')} / updated {last.get('updated')} / "
-                 f"skipped {last.get('skipped')} / failed {last.get('failed')}")
-    lines.append(f"  DSH 记忆轨  {write_path.get('dsh_tracks')} 个项目轨, "
-                 f"{write_path.get('dsh_daily_files')} 个日志（最新 "
-                 f"{write_path.get('dsh_latest_daily')}）")
+    if write_path.get("mode") == "unknown":
+        lines.append("[写入路径 / 相位未知]")
+        lines.append(f"  标记        {write_path.get('marker')} 存在但不可信："
+                     f"{write_path.get('reason')}")
+        lines.append("  判据        无法选择；不回退到已退役的 mem-sync 日志（那条路径已不存在）")
+    elif write_path.get("mode") == "cutover":
+        ledger = write_path.get("ledger") or {}
+        lines.append("[写入路径 / cutover：账本]")
+        if ledger.get("readable"):
+            age = ledger.get("age_hours")
+            lines.append(f"  账本        {ledger.get('units')} units  "
+                         f"{_mb(ledger.get('bytes'))}  最后写入 "
+                         f"{ledger.get('last_write_at')}"
+                         f"（{'n/a' if age is None else f'{age} h'} 前，非导入事件）")
+            lines.append(f"  最近单元更新 {ledger.get('last_unit_update_at')}"
+                         f"（导入/归档也会刷新这一列，所以不作为写入判据）")
+        else:
+            lines.append(f"  账本        不可读  {ledger.get('path')}  "
+                         f"{ledger.get('error') or '不存在'}")
+        lines.append(f"  mem-sync    已退役（epoch {write_path.get('epoch')}）；判据改读账本，"
+                     f"不再要求小时级产出")
+    else:
+        lines.append("[写入路径 / DSH -> 主库]")
+        last = write_path.get("last") or {}
+        lines.append(f"  mem-sync    {write_path.get('age_hours')} h 前  "
+                     f"created {last.get('created')} / updated {last.get('updated')} / "
+                     f"skipped {last.get('skipped')} / failed {last.get('failed')}")
+        lines.append(f"  DSH 记忆轨  {write_path.get('dsh_tracks')} 个项目轨, "
+                     f"{write_path.get('dsh_daily_files')} 个日志（最新 "
+                     f"{write_path.get('dsh_latest_daily')}）")
 
     lines.append("")
     lines.append("[本地 profile（遗留存储，增长即异常）]")
