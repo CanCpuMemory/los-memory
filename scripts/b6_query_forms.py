@@ -36,11 +36,12 @@ def render(report: dict) -> str:
              f"({report['events']} events, threshold {report['threshold']}/form)"]
     if not report.get("exists"):
         lines.append(f"  note: {report.get('note')}")
-    header = f"{'form':16s}{'total':>6s}{'gap':>5s}"
+    header = f"{'form':16s}{'client':>7s}{'gap':>5s}{'dsh':>6s}"
     header += "".join(f"{source:>8s}" for source in sources)
+    header += "  gate"
     lines.append(header)
     for form, entry in report["by_form"].items():
-        line = f"{form:16s}{entry['total']:>6d}{entry['gap']:>5d}"
+        line = f"{form:16s}{entry['client_total']:>7d}{entry['gap']:>5d}{entry['dsh']:>6d}"
         line += "".join(f"{entry['by_source'].get(source, 0):>8d}" for source in sources)
         line += "  " + ("ok" if entry["satisfied"] else "short")
         lines.append(line)
@@ -48,8 +49,12 @@ def render(report: dict) -> str:
         lines.append(f"unknown form: {report['unknown_form']} events "
                      f"(classifier unavailable; they do not count toward any form)")
     verdict = ("satisfied" if report["satisfied"]
-               else f"short by {report['gap_total']} queries")
+               else f"short by {report['gap_total']} client queries")
     lines.append(f"B6 gate: {verdict}")
+    lines.append("  (gate counts non-cli sources only; cli is shown but never "
+                 "satisfies it)")
+    lines.append("  DSH alone: " + ("satisfied" if report["dsh_satisfied"]
+                                    else "short"))
     return "\n".join(lines)
 
 

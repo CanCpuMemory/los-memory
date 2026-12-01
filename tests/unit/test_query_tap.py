@@ -122,11 +122,42 @@ def test_summarize_reports_the_gap_to_the_gate() -> None:
     report = tap.summarize(rows, threshold=30)
 
     assert report["satisfied"] is False
-    assert report["gap_total"] == 1
+    assert report["dsh_satisfied"] is False
+    assert report["gap_total"] == 60
     assert report["by_form"]["literal_anchor"] == {
-        "total": 29, "by_source": {"cli": 29}, "gap": 1, "satisfied": False}
+        "total": 29, "client_total": 0, "dsh": 0, "by_source": {"cli": 29},
+        "gap": 30, "satisfied": False, "dsh_satisfied": False}
     assert report["by_form"]["conceptual"]["by_source"] == {"dsh": 31}
+    assert report["by_form"]["conceptual"]["client_total"] == 31
     assert report["sources"] == {"cli": 59, "dsh": 31}
+
+
+def test_cli_probes_never_satisfy_the_gate() -> None:
+    """A gate a few shell commands can satisfy is not measuring usage."""
+    rows = [{"form": form, "source": "cli"} for form in tap.FORMS for _ in range(30)]
+
+    report = tap.summarize(rows, threshold=30)
+
+    assert report["satisfied"] is False
+    assert report["gap_total"] == 90
+
+
+def test_client_queries_satisfy_it_and_dsh_is_reported_separately() -> None:
+    rows = ([{"form": form, "source": "os-seams"} for form in tap.FORMS for _ in range(30)])
+
+    report = tap.summarize(rows, threshold=30)
+
+    assert report["satisfied"] is True
+    assert report["dsh_satisfied"] is False
+
+
+def test_dsh_queries_satisfy_both_readings() -> None:
+    rows = [{"form": form, "source": "dsh"} for form in tap.FORMS for _ in range(30)]
+
+    report = tap.summarize(rows, threshold=30)
+
+    assert report["satisfied"] is True
+    assert report["dsh_satisfied"] is True
 
 
 def test_summarize_counts_unclassifiable_rows_separately() -> None:

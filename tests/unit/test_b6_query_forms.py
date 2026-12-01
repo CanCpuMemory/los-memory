@@ -57,6 +57,19 @@ def test_satisfied_gate_exits_zero(tmp_path: Path) -> None:
     assert "B6 gate: satisfied" in result.stdout
 
 
+def test_cli_only_events_do_not_satisfy_the_gate(tmp_path: Path) -> None:
+    path = tmp_path / "tap.jsonl"
+    path.write_text("\n".join(
+        json.dumps({"ts": 1.0 + index, "source": "cli", "form": form, "query": f"{form}-{index}"})
+        for form in ("literal_anchor", "short_cjk", "conceptual") for index in range(30)) + "\n",
+        encoding="utf-8")
+
+    result = run("--path", str(path))
+
+    assert result.returncode == 1
+    assert "short by 90 client queries" in result.stdout
+
+
 def test_missing_tap_is_short_not_green(tmp_path: Path) -> None:
     result = run("--json", "--path", str(tmp_path / "absent.jsonl"))
 

@@ -42,6 +42,10 @@ DEFAULT_SOURCE = "cli"
 DISABLED_VALUES = {"off", "0", "false", "no"}
 
 FORMS = ("literal_anchor", "short_cjk", "conceptual")
+# Sources that must not count toward the B6 gate: a direct CLI search is
+# where a probe lives, so counting it would let a few shell commands satisfy
+# a gate about real usage. They stay visible in the per-source split.
+PROBE_SOURCES = frozenset({"cli"})
 
 # A query can contain the very credential someone was looking for. The tap is
 # local and 0600, but "local" is not "safe to keep in a file that outlives the
@@ -216,12 +220,16 @@ def read(path=None, db_path=None, *, strict: bool = False) -> list[dict[str, Any
 def summarize(rows: list[dict[str, Any]], *, threshold: int = 30) -> dict[str, Any]:
     """Count events per form and per source, and state the gap to the gate.
 
-    ``satisfied`` is about the **total** across sources: a real question is real
-    whoever asked it. The per-source split is reported beside it because B6 also
-    needs DSH's own share — a corpus of CLI probes would not prove the read path.
+    The gate's number is **client** queries, i.e. everything except ``cli``:
+    a direct CLI search is exactly where a probe lives, and a gate that a few
+    shell commands can satisfy is not measuring usage. ``cli`` stays in the
+    per-source split (and in ``total``) so the exclusion is visible, and DSH's own
+    share is reported separately — the read path being replaced is DSH's, so a
+    green total made of other clients would not prove it.
     """
     by_form: dict[str, dict[str, Any]] = {
-        form: {"total": 0, "by_source": {}, "gap": threshold, "satisfied": False}
+        form: {"total": 0, "client_total": 0, "dsh": 0, "by_source": {},
+               "gap": threshold, "satisfied": False, "dsh_satisfied": False}
         for form in FORMS
     }
     unknown = 0
@@ -236,8 +244,13 @@ def summarize(rows: list[dict[str, Any]], *, threshold: int = 30) -> dict[str, A
         entry = by_form[form]
         entry["total"] += 1
         entry["by_source"][source] = entry["by_source"].get(source, 0) + 1
-        entry["gap"] = max(0, threshold - entry["total"])
-        entry["satisfied"] = entry["total"] >= threshold
+        if source not in PROBE_SOURCES:
+            entry["client_total"] += 1
+        if source == "dsh":
+            entry["dsh"] += 1
+        entry["gap"] = max(0, threshold - entry["client_total"])
+        entry["satisfied"] = entry["client_total"] >= threshold
+        entry["dsh_satisfied"] = entry["dsh"] >= threshold
     return {
         "events": len(rows),
         "threshold": threshold,
@@ -245,5 +258,6 @@ def summarize(rows: list[dict[str, Any]], *, threshold: int = 30) -> dict[str, A
         "by_form": by_form,
         "unknown_form": unknown,
         "satisfied": all(entry["satisfied"] for entry in by_form.values()),
+        "dsh_satisfied": all(entry["dsh_satisfied"] for entry in by_form.values()),
         "gap_total": sum(entry["gap"] for entry in by_form.values()),
     }
