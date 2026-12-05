@@ -1,0 +1,175 @@
+# 延迟与代码健康计划（2026-12-05）
+
+> 目标不是"看起来更快"，而是**每一步都有可复跑的数字和一个会失败的判据**。
+> 结论先行：100x 只对 trivial 读成立，且需要去掉"每次起进程"；snapshot/search 有物理地板。
+> 删除 50% 在"不破坏任何东西"的前提下不成立；能安全删的是已声明弃用的 approval（15.2%）。
+
+## 1. 基线（本机，7,289 units / 140 MB，2026-12-05 15:40）
+
+| 阶段 | p50 | 说明 |
+| --- | ---: | --- |
+| 解释器 + site | 26 ms | 每条命令都付 |
+| `import memory_tool.cli` | 22 ms（累计 48） | |
+| 构建 parser（`--help`） | 55 ms（累计 103） | 其中 ~49 ms 是扩展/approval 的 eager import |
+| `mem list --limit 1` 全程 | 123 ms | 真正干活约 20 ms |
+| 库内：开库 / count / 单条读 | 0.27 / 0.74 / 0.04 ms | |
+| 库内：search（索引命中） | 7–12 ms | |
+| 库内：snapshot 构建 | 35 ms | 16k 字符渲染 |
+
+推论：
+
+- trivial 读的 100x（≤1.2 ms）**必须**由常驻进程直接服务；Python CLI 冷启动的地板是 ~48 ms。
+- search 地板 7–12 ms ⇒ 最多 10–17x；snapshot 地板 35 ms ⇒ 最多 3–4x。**不对这两条承诺 100x。**
+
+## 2. Stage A：按 argv 只注册需要的扩展（目标 1.6–1.8x）
+
+现状：`_build_parser()` 无条件 import 四个扩展的 CLI 模块（`cli_knowledge` 等，连带
+`knowledge_base` / recovery / attribution），约 49 ms；而绝大多数命令（`mem *`、`memory *`）
+并不需要它们。
+
+设计：
+
+- `_build_parser(extensions: set[str] | None = None)`；`None` = 全量（保持 `--help` 原样）。
+- `parse_args` 先做 legacy 重写，再用**一个**共享扫描器 `_locate_command(argv)` 找命令：
+  - 扫描器只认全局 flag/value（与 legacy 重写同一份数据），遇到未知选项或顶层
+    `-h/--help` ⇒ 返回 None ⇒ 全量（错误/帮助必须列全）。
+  - 命令在 `-h/--help` **之前** ⇒ 全量；帮助在命令**之后** ⇒ 只注册该命令的组
+    （那是子命令自己的帮助，不依赖其他组）。
+  - 首 token 是顶层扩展组（`incident/recovery/knowledge/approval`）⇒ 只注册该组；
+    `attribution` 不是顶层命令（它是 `incident` 的子命令），刻意不算组。
+  - 已知核心命令 ⇒ 不注册扩展组；未知 token ⇒ 全量（choices 与全量解析器一致）。
+  - `MEMORY_DISABLE_EXTENSIONS` 命中 ⇒ 全量（否则错误信息会少列其他已启用命令）。
+- `register_extensions(..., names=...)` 增加可选过滤，默认全量；approval 同样按需。
+- 执行路径不变：`get_extension_handler(name)` 仍按需 import。
+
+可观测：
+
+- `LOS_MEMORY_TIMING=1` 时把 `{"phase":"build_parser","ms":…,"extensions":[…]}` 打到 stderr
+  （只加一行，不改变 stdout/退出码）；默认关闭，零行为影响。
+- 新增 `scripts/bench_cli.py`：对命令矩阵跑 N 次，输出 p50/p95、相对基线的比值，
+  可按 `--max-ms` 设阈值并以非零退出（CI/人工都能用）。
+
+可验证（必须全过）：
+
+1. 命令矩阵 parity：`--help`、`mem list`、`mem search`、`mem snapshot`、`memory list`、
+   `knowledge --help`、未知命令；stdout/退出码与改动前一致（`--help` 逐字节或结构化快照）。
+2. import 断言（子进程）：`_build_parser(extensions=set())` 后 `sys.modules` 不得出现
+   `memory_tool.cli_knowledge` 等；`extensions={"knowledge"}` 后必须出现。
+3. `MEMORY_DISABLE_EXTENSIONS=knowledge` 时，`knowledge` 仍按"未知命令"处理（与现状一致）。
+4. 全量 `tests/unit` 与 `tests/cli` 绿。
+
+风险：help 文案漂移、legacy 重写与扩展名冲突、未知命令的错误信息变化。三者都由上面的
+parity 用例覆盖。回滚：`_build_parser()` 缺省行为即全量，删除 argv 判定即可。
+
+## 3. Stage B：常驻 daemon（只对 trivial 读承诺 60–100x）
+
+**立项前提（必须写进文档，否则是假 100x）**：Python CLI 每条命令仍要付 ~48 ms 启动；
+100x 只在**直接连 socket 的调用方**成立（Node/DSH 插件、`nc` 客户端、未来的原生客户端）。
+若调用方仍是 `python -m memory_tool`，Stage B 只能把 123 ms 降到 ~55–70 ms（约 2x）。
+
+架构（最小可用）：
+
+- `los-memory daemon`：Unix socket `<state>/memd.sock`（目录 0700、socket 0600），
+  单线程事件循环，启动时构建一次 parser；读请求复用只读连接，写请求每请求新连接
+  （避免跨命令事务状态泄漏）。
+- 协议：一行一个 JSON 请求 `{"v":1,"argv":[…],"cwd":…}`，一行响应
+  `{"v":1,"rc":…,"stdout":…,"stderr":…}`；单请求 1 MiB 上限、5 s 超时。
+- 客户端：`LOS_MEMORY_DAEMON=auto|off`（默认 off，先影子）；连不上/版本不符/超时即回退
+  进程内执行，并把 `fallback_reason` 记到 stderr 一行。
+- 安全：仅 Unix socket；`SO_PEERCRED` 校验 uid；无 TCP；拒绝 `..`/环境注入；不转发 env。
+
+可观测（`mem daemon status --json`）：
+
+- `pid`、`started_at`、`version`、`requests_total`、`p50_ms`、`p95_ms`、`fallbacks`、
+  `last_fallback_reason`、`db_path`、`idle_s`；结构化日志一行一请求（argv 摘要，不记内容）。
+
+可验证：
+
+1. parity：同一 argv 经 daemon 与进程内执行，stdout/rc 一致（覆盖读、写、错误、非 UTF-8）。
+2. 故障：`kill -9` 后进行中请求返回可判别错误、下一个请求自动重启/回退；陈旧 socket 清理；
+   版本不匹配拒绝并回退；并发 8 客户端无交叉污染。
+3. 权限：socket 0600、目录 0700、其他 uid 连接被拒。
+4. 性能判据：`bench_cli.py --daemon` 对 `mem list` p50 ≤ 5 ms（直接 socket 客户端），
+   且不劣于进程内；search/snapshot 只要求 parity，不承诺 100x。
+
+回滚：`LOS_MEMORY_DAEMON=off` + 删 socket；CLI 永远保留进程内路径。
+
+## 4. Stage C：删除（可验证的消费者清单）
+
+现状：`memory_tool` 36,950 行；把 `cli/client/viewer/ingest/shadow_mcp/scripts` 都当入口，
+静态不可达 36.6%（13,534 行）；其中 approval 5,610 行（15.2%）已声明弃用/迁移中。
+
+规则：
+
+- 每个候选先建**消费者清单**：pyproject scripts、README 命令、MCP/launchd 配置、`scripts/`
+  import、tests、docs 引用；任一存在即不删，除非同步改消费者。
+- 先删 approval（迁移完成的判据：`dual_write_observe` 相位、旧作业无引用、回退面存在），
+  单独提交；再删静态不可达且无消费者的 helper（vulture + 覆盖率双证）。
+- 50% 只能通过产品决策（删 shadow/service_contract/viewer 等有契约的面），不在本计划内。
+
+验证：删除前后 `tests/unit`、`tests/cli` 全绿；`mem --help` 快照差异只允许是预期项；
+重新生成 import 图，不出现新的悬挂引用。
+
+## 5. Stage D：属性测试与不变量
+
+- 29 个 `fix` 提交按类分：搜索/召回、shadow/存储、ledger 生命周期/预算、console/注入、CI/卫生。
+  环境类不适合属性测试；其余逐一映射为 Hypothesis 性质。
+- 已完成：唯一子串召回、任意输入不抛未登记异常；抓到 3 个反例（已修 2，NUL 严格 xfail）。
+- 下一批：slot 唯一、revision 连续、archive/restore 恒等、import 幂等、bundle 预算、
+  cleanup apply/revert 恒等。
+- 不变量：现场 SQL 体检（13 项）+ 对小状态机（slot/revision）做有界穷举。
+  `add_blocked` 是无 unit 的合法事件——不变量要写成"除它之外"。
+
+## 6. 给 Codex 的三个问题
+
+1. Stage A 的 argv 选择性注册：`--help`、未知命令、`MEMORY_DISABLE_EXTENSIONS` 的边界是否
+   覆盖全？有没有比"按首 token 过滤"更简单且不漂移的做法？
+2. Stage B：单线程 + 读连接复用/写每请求新连接，是否会在 SQLite WAL 下产生
+   `database is locked` 或读到旧快照？`SO_PEERCRED` 与陈旧 socket 的最小正确做法？
+3. Stage C：approval 迁移完成的可机械判定条件是什么？在没有消费者清单时，删除的
+   最小安全集应该怎么定义？
+
+
+## 7. 执行状态（2026-12-05 16:05）与 Codex 评审处置
+
+### 7.1 Stage A 已落地（可复跑）
+
+- 代码：`_locate_command` 单一扫描器；`_build_parser(extensions)`；`extensions.register_extensions(names=...)`。
+- 观测：`LOS_MEMORY_TIMING=1` 输出 `{"phase":"build_parser","ms":…,"extensions":[…]}`；
+  `scripts/bench_cli.py --runs N [--max-p50 NAME=MS]` 输出 p50/p95 并可失败。
+- 实测（本机，波动区间）：
+  | 命令 | 改前 p50 | 改后 p50 |
+  | --- | ---: | ---: |
+  | `mem list` | 123 ms | 83–100 ms |
+  | `mem search` | 117 ms | 85–95 ms |
+  | `mem snapshot` | 128 ms | 99–107 ms |
+  | `mem --help` | 103 ms | 74 ms |
+  | 顶层 `--help` | 103 ms | 106 ms（仍需全量，属预期） |
+  - parser 构建：核心命令 20–32 ms（改前 47–55 ms）；`knowledge --help` 24 ms。
+- 判据（已进 `tests/unit/test_cli_lazy_extensions.py`，12 例）：核心/legacy 命令不注册扩展；
+  帮助位置；顶层帮助列全；未知/禁用扩展回退全量；子进程 `sys.modules` 证明未导入
+  `cli_knowledge`/`knowledge_base`/`recovery_executor`；**选择性 parser 与全量 parser 的
+  `mem --help` / `knowledge --help` 输出逐字节相同**（Codex 建议的对照）。
+
+### 7.2 Codex 评审的三条修正（已采纳）
+
+1. **A：** 不要维护两套 argv 扫描器；用全量 parser 作对照比较 stdout/stderr/退出码；
+   未知或含糊输入默认全量。→ 已合成 `_locate_command`，并加逐字节对照用例。
+2. **B：** 单线程只串行 daemon 内请求，挡不住其他进程写库；读事务/游标会保留旧快照并妨碍
+   checkpoint；`schema.py` 的 busy timeout 30 s 超过方案的 5 s；`SO_PEERCRED` 是 Linux 接口。
+   **写请求超时后不能自动重放**（提交可能已成功，应返回“结果未知”）。
+   最小落地顺序：先只支持经验证的**读命令**；每请求结束关闭游标/事务，出错丢弃连接；
+   锁等待服从请求期限；macOS 用 `getpeereid`/`LOCAL_PEERCRED`；启动时单实例锁 +
+   校验 socket 类型/属主/活跃性，只在锁内删陈旧 socket；用两个独立进程验证外部写入可见性、
+   持锁超时与 WAL checkpoint。
+3. **C：** `dual_write_observe` 记录的是记忆写路径 cutover，**不能**证明 approval 迁移完成；
+   approval 自身有 local-only / dual-write / remote-only 配置，仓库仍有公开用法与迁移测试。
+   **没有消费者清单时，安全删除集为空**；静态不可达和覆盖率只能提供候选。
+   最小验收：每个部署记录远端接管证据、数据与未完成请求对账、调用方迁移、回退恢复演练、
+   迁移回归结果，并规定观察窗口与阈值；缺任一不通过。
+
+### 7.3 当前结论
+
+- Stage A 完成；Stage B/C 仍只是设计，**不删任何代码、不上 daemon**。
+- 下一步（需拍板）：先做 Stage B 的**只读命令**原型 + parity/故障用例；approval 删除
+  等消费者清单与迁移证据齐备后再动。

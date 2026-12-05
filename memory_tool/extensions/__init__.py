@@ -52,23 +52,26 @@ def is_extension_enabled(name: str) -> bool:
 def register_extensions(
     subparsers: argparse._SubParsersAction,
     show_warnings: bool = True,
+    names: set[str] | None = None,
 ) -> list[str]:
-    """Register all enabled extensions.
+    """Register enabled extensions, optionally only the named ones.
 
-    Args:
-        subparsers: The argparse subparsers action
-        show_warnings: Whether to show deprecation/experimental warnings
-
-    Returns:
-        List of registered extension names
+    ``names=None`` keeps the historical "register everything" behaviour (used
+    for ``--help`` and for error messages that must list every choice). Passing
+    a set lets a real command import only the extension it is about: the
+    extension CLI modules pull in knowledge_base / recovery / attribution,
+    which cost ~49 ms at every startup otherwise.
     """
     global _extensions_loaded
 
     disabled = get_disabled_extensions()
+    wanted = None if names is None else set(names)
     registered = []
 
     for name, (module_path, register_func, _, status) in _EXTENSION_REGISTRY.items():
         if name in disabled:
+            continue
+        if wanted is not None and name not in wanted:
             continue
 
         try:

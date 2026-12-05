@@ -25,6 +25,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import warnings
 from typing import Sequence
 from dataclasses import asdict
@@ -192,38 +193,49 @@ def _add_global_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--verbose", "-v", action="store_true", default=argparse.SUPPRESS, help="Verbose output")
 
 
-def _rewrite_legacy_command_argv(argv: Sequence[str]) -> tuple[list[str], str | None]:
-    """Rewrite legacy flat commands to their nested equivalents before parsing."""
-    command_index: int | None = None
-    raw_argv = list(argv)
-    idx = 0
-    while idx < len(raw_argv):
-        token = raw_argv[idx]
+def _locate_command(argv: Sequence[str]) -> tuple[int, str] | None:
+    """Return ``(index, token)`` of the command, or None when it cannot be told.
+
+    One scanner for both legacy rewriting and extension selection: two copies
+    drifted apart (Codex review 2026-12-05). Unknown options and top-level
+    ``-h/--help`` return None so the caller falls back to the full parser; help
+    *after* the command never reaches this function because scanning stops at the
+    command token.
+    """
+    index = 0
+    while index < len(argv):
+        token = argv[index]
         if token == "--":
-            if idx + 1 < len(raw_argv):
-                command_index = idx + 1
-            break
+            return (index + 1, argv[index + 1]) if index + 1 < len(argv) else None
         if token in GLOBAL_FLAG_OPTIONS:
-            idx += 1
+            index += 1
             continue
         if token in GLOBAL_OPTIONS_WITH_VALUES:
-            idx += 2
+            index += 2
             continue
         if token.startswith("-o") and token != "-o":
-            idx += 1
+            index += 1
             continue
-        if any(token.startswith(f"{option}=") for option in GLOBAL_OPTIONS_WITH_VALUES if option.startswith("--")):
-            idx += 1
+        if any(
+            token.startswith(f"{option}=")
+            for option in GLOBAL_OPTIONS_WITH_VALUES
+            if option.startswith("--")
+        ):
+            index += 1
             continue
         if token.startswith("-"):
-            return raw_argv, None
-        command_index = idx
-        break
+            return None
+        return index, token
+    return None
 
-    if command_index is None or command_index >= len(raw_argv):
+
+def _rewrite_legacy_command_argv(argv: Sequence[str]) -> tuple[list[str], str | None]:
+    """Rewrite legacy flat commands to their nested equivalents before parsing."""
+    raw_argv = list(argv)
+    located = _locate_command(raw_argv)
+    if located is None:
         return list(argv), None
-
-    legacy_command = raw_argv[command_index]
+    command_index, legacy_command = located
     target = LEGACY_COMMAND_ALIASES.get(legacy_command)
     if target is None:
         return list(argv), None
@@ -604,14 +616,21 @@ def _register_ledger_subcommands(subparsers: argparse._SubParsersAction) -> None
 def _register_extension_subcommands(
     parser: argparse.ArgumentParser,
     subparsers: argparse._SubParsersAction,
+    names: set[str] | None = None,
 ) -> None:
-    """Register extension and migrating command groups."""
+    """Register extension and migrating command groups.
+
+    ``names=None`` registers everything (``--help``/unknown-command path);
+    a set registers only those groups, so a `mem` command does not import the
+    four extension CLIs.
+    """
     # Register extensions via static registration system
-    registered = register_extensions(subparsers, show_warnings=False)
+    registered = register_extensions(subparsers, show_warnings=False, names=names)
 
     # Register migrating approval with deprecation warning
     # Use lazy import to avoid import-time deprecation warnings
-    if _approval_available and "approval" not in get_disabled_extensions():
+    wants_approval = names is None or "approval" in names
+    if wants_approval and _approval_available and "approval" not in get_disabled_extensions():
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # Suppress immediate warning
             add_approval_subcommands, _ = _load_approval()
@@ -622,8 +641,59 @@ def _register_extension_subcommands(
     parser.registered_extensions = registered  # type: ignore
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    """Build the CLI argument parser with all command groups."""
+# Groups whose registration imports a heavy CLI module. Kept as data so the
+# argv-based filter and `_register_extension_subcommands` can't drift apart.
+# `attribution` is a subcommand of `incident` (not a top-level choice), so it is
+# deliberately absent: treating it as a group would change the invalid-choice
+# error message compared with the full parser.
+_EXTENSION_GROUPS = {"incident", "recovery", "knowledge", "approval"}
+
+# Commands registered by the core registration functions (no extension import).
+_CORE_COMMANDS = {
+    "init",
+    "memory",
+    "observation",
+    "session",
+    "checkpoint",
+    "project",
+    "tool",
+    "admin",
+    "review",
+    "mem",
+}
+
+
+def _extensions_for_argv(argv: Sequence[str]) -> set[str] | None:
+    """Decide which extension groups the parser must register for this argv.
+
+    ``None`` means "all": help and unknown commands must list every choice.
+    A set means only those groups are imported; the dispatch path imports the
+    handler later exactly as before. Global options with values are skipped so
+    ``--profile codex mem list`` still identifies ``mem``.
+    """
+    located = _locate_command(argv)
+    return None if located is None else _extensions_for_command(located[1])
+
+
+def _extensions_for_command(command: str | None) -> set[str] | None:
+    """Map one command token to the extension groups its parser needs."""
+    if command is None:
+        return None
+    if command in _EXTENSION_GROUPS:
+        # A disabled extension is not a registered choice; fall back to the full
+        # parser so the error message lists every *enabled* command (parity).
+        return None if command in get_disabled_extensions() else {command}
+    if command in _CORE_COMMANDS:
+        return set()
+    return None
+
+
+def _build_parser(extensions: set[str] | None = None) -> argparse.ArgumentParser:
+    """Build the CLI argument parser with all command groups.
+
+    ``extensions=None`` keeps the historical full build (help/unknown errors);
+    a set is the fast path used by ``parse_args`` for a known command.
+    """
     parser = argparse.ArgumentParser(
         description="los-memory: Memory ledger for AI agent observations",
         prog="los-memory",
@@ -641,7 +711,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _register_admin_subcommands(subparsers)
     _register_review_subcommands(subparsers)
     _register_ledger_subcommands(subparsers)
-    _register_extension_subcommands(parser, subparsers)
+    _register_extension_subcommands(parser, subparsers, names=extensions)
     return parser
 
 
@@ -649,7 +719,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     rewritten_argv, legacy_command = _rewrite_legacy_command_argv(raw_argv)
-    parser = _build_parser()
+    extensions = _extensions_for_argv(rewritten_argv)
+    started = time.perf_counter()
+    parser = _build_parser(extensions)
+    if os.environ.get("LOS_MEMORY_TIMING"):
+        # One JSON line on stderr, opt-in: makes "which groups did this command
+        # pay for" observable without touching stdout or the exit code.
+        print(
+            json.dumps(
+                {
+                    "phase": "build_parser",
+                    "ms": round((time.perf_counter() - started) * 1000, 2),
+                    "extensions": sorted(extensions) if extensions is not None else "all",
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
     args = parser.parse_args(rewritten_argv)
     if legacy_command is not None:
         args.legacy_command = legacy_command
