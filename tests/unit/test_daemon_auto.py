@@ -167,6 +167,7 @@ def test_auto_falls_back_when_the_socket_is_absent(monkeypatch, capsys) -> None:
     monkeypatch.setenv("LOS_MEMORY_DAEMON_DEBUG", "1")
     assert daemon.maybe_forward(READ) is None
     assert "socket_absent" in capsys.readouterr().err
+    shutil.rmtree(absent.parent, ignore_errors=True)
 
 
 def test_maybe_forward_is_off_by_default(monkeypatch) -> None:
@@ -182,13 +183,17 @@ def test_maybe_forward_refuses_writes_before_touching_the_socket(monkeypatch, ca
 
 
 def test_daemon_internal_run_never_forwards(running) -> None:
-    _state, _db, sock, _process = running
+    _state, db, sock, _process = running
     before = daemon.status(sock)["requests"]
     previous = os.environ.get("LOS_MEMORY_DAEMON")
     os.environ["LOS_MEMORY_DAEMON"] = "auto"
     os.environ["LOS_MEMORY_DAEMON_SOCKET"] = str(sock)
     try:
-        rc, stdout, stderr = daemon._run_cli(["mem", "list", "--limit", "1", "--format", "json"])
+        # Pin --db: an unpinned CLI call would read the operator's profile ledger
+        # locally and fail on CI where that ledger does not exist.
+        rc, stdout, stderr = daemon._run_cli(
+            ["--db", str(Path(db).resolve()), "mem", "list", "--limit", "1", "--format", "json"]
+        )
     finally:
         if previous is None:
             os.environ.pop("LOS_MEMORY_DAEMON", None)
