@@ -303,6 +303,44 @@ def test_search_paths_and_no_match_behaviour(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_unrepresentable_two_char_term_does_not_become_an_empty_answer(tmp_path: Path) -> None:
+    """A 2-character term is not always a CJK bigram.
+
+    Measured on the live ledger 2026-12-05: the literal '（约 3 分钟）' exists in an
+    active unit, but '（约' was routed to the bigram index because it contains a CJK
+    character. That index can never contain the bracket, so its candidate set was
+    empty and the old early return answered [] — contradicting the module contract
+    "recall can never be worse than a full scan".
+    """
+    conn, ledger = open_ledger(tmp_path / "s.sqlite3")
+    try:
+        with ledger.transaction():
+            unit = ledger.add("memory", "等待（约 3 分钟）后重试同一件事")
+        result = ledger.search("（约 3 分钟）")
+        assert [hit["id"] for hit in result["results"]] == [unit["id"]]
+        assert result["meta"]["paths"]["（约"] == "scan"
+    finally:
+        conn.close()
+
+
+def test_all_scan_terms_still_find_the_unit(tmp_path: Path) -> None:
+    """With no indexable term at all, the scan path must answer, not [].
+
+    This is the other half of the same contract: the empty-candidate shortcut is
+    only safe when every term was representable by an index.
+    """
+    conn, ledger = open_ledger(tmp_path / "s.sqlite3")
+    try:
+        with ledger.transaction():
+            unit = ledger.add("memory", "等待（约 3 分钟）后重试同一件事")
+        result = ledger.search("（约")
+        assert [hit["id"] for hit in result["results"]] == [unit["id"]]
+        assert result["meta"]["mode"] == "scan"
+        assert result["meta"]["paths"] == {"（约": "scan"}
+    finally:
+        conn.close()
+
+
 def test_search_matches_body_not_program_tokens(tmp_path: Path) -> None:
     """The index carries the body, the summary value and `[<project>]`; not identity/date/scope."""
     indexed = searchable_text("[id:aaaa1111] [2026-01-05] [branch:main] [summary:网关端口] 正文 §7")

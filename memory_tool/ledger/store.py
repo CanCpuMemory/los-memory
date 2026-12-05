@@ -1341,8 +1341,14 @@ class Ledger:
         if track is not None and track not in TRACKS:
             raise ValueError("unknown_track")
 
-        terms = [term for term in _casefold(query).split() if term]
-        paths = {term: _term_path(term) for term in terms}
+        raw_terms = [term for term in query.split() if term]
+        terms = [_casefold(term) for term in raw_terms]
+        # A term whose casefold changes its length cannot be served by the index:
+        # the index stores the raw text, while queries are casefolded ('ß' -> 'ss',
+        # 'ﬁ' -> 'fi'). Route those to the scan; the Python filter applies the same
+        # casefold, so recall stays authoritative without a reindex.
+        lossy = {term for term, raw in zip(terms, raw_terms) if len(term) != len(raw)}
+        paths = {term: ("scan" if term in lossy else _term_path(term)) for term in terms}
         usable = {"trigram": self._fts_has_rows(), "bigram": self._count(
             "SELECT COUNT(*) FROM cjk_bigrams"
         ) > 0}
@@ -1378,8 +1384,18 @@ class Ledger:
                 meta["index_error"] = str(exc)
                 candidates = None
         meta["scan_terms"] = uncovered or None
-        if candidates is not None and not candidates:
-            return {"results": [], "meta": {**meta, "hits": 0}}
+        if candidates is not None and not candidates and uncovered:
+            # An empty candidate set is only "no match" when every term was
+            # representable. If some term could not be indexed at all, the empty
+            # set is **lossy-index evidence** and the answer would be wrong:
+            # measured on the live ledger 2026-12-05, '（约 3 分钟）' existed in an
+            # active unit while the 2-character term '（约' was routed to the CJK
+            # bigram index (which can never contain a bracket) and the early return
+            # answered []. Fall back to the scan in that case; when every term is
+            # representable, keep the cheap empty answer.
+            meta["index_empty"] = True
+            meta["mode"] = "scan"
+            candidates = None
 
         sql = _LATEST_REVISION_SQL + "WHERE 1=1"
         params: list[Any] = []
@@ -1856,11 +1872,17 @@ def _casefold(text: str) -> str:
 
 
 def _term_path(term: str) -> str:
-    """Which index path can serve this term, or ``scan`` when none can."""
-    if CJK_CHAR.search(term):
-        if len(term) >= FTS_MIN_TERM:
-            return "trigram"
-        return "bigram" if len(term) == 2 else "scan"
+    """Which index path can serve this term, or ``scan`` when none can.
+
+    The bigram index only ever contains pairs of CJK characters, so a
+    2-character term is routed there **only when both characters are CJK**.
+    A term like ``（约`` used to be routed to bigram because it contains a CJK
+    character; the bracket can never be in that index, so the candidate set was
+    guaranteed empty and the search answered [] for text that exists
+    (2026-12-05 counterexample).
+    """
+    if len(term) == 2 and all(CJK_CHAR.match(char) for char in term):
+        return "bigram"
     return "trigram" if len(term) >= FTS_MIN_TERM else "scan"
 
 
