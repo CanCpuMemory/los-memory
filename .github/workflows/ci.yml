@@ -61,6 +61,8 @@ jobs:
             tests/unit/test_ledger_boundary.py \
             tests/unit/test_ledger_store.py \
             tests/unit/test_ledger_invariants.py \
+            tests/unit/test_ledger_concurrency.py \
+            tests/unit/test_ledger_scale.py \
             tests/unit/test_ledger_import.py \
             tests/unit/test_ledger_cli.py \
             tests/unit/test_ledger_snapshot.py \

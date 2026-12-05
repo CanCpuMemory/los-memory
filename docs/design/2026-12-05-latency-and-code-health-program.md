@@ -253,3 +253,37 @@ parity 用例覆盖。回滚：`_build_parser()` 缺省行为即全量，删除 
 边界要说清：这是**随机化反例搜索**，不是证明；每条 20 例、库规模 1–12 条，覆盖的是状态机与预算，
 不覆盖并发（事务内单线程）和真实 11k 语料。下一批可加：handoff 证据链、concurrency（双连接 CAS）、
 11k 规模下的快照预算。
+
+
+### 7.8 Tranche 1：双连接 CAS + 11k 规模（2026-12-05）
+
+**CAS 反例（修复前，两个独立连接）**：
+
+1. 两个并发 `supersede` 同一旧 unit → **两个 active 后继**（同一 slot），旧 unit 的
+   `superseded_by` 只指向其中一个；slot 唯一性被破坏。
+2. 两个并发 `replace` 同一 unit → 一个正常写 revision N+1，另一个抛裸
+   `sqlite3.IntegrityError`（唯一 revision 索引兜住了数据，但错误契约破了）。
+
+修法：`add` / `replace` / `supersede` 在**第一次读之前** `self._begin_write()`（`BEGIN IMMEDIATE`）。
+失败方现在会等锁、重读，然后得到正常结果或 `LedgerRefusedError("unit_not_active")`；
+`merge/split/erase` 早已这么做，`add/replace/supersede` 是漏掉的三个。
+
+判据 `tests/unit/test_ledger_concurrency.py` **3 例**：
+- 并发同 slot `add` → 仍只有 1 条 active；
+- 并发 `replace` → 两个都成功，revision 1/2/3 连续，无裸 `IntegrityError`；
+- 并发 `supersede` → 1 个成功 + 1 个 typed refusal，恰有 1 个 active 后继。
+
+**11k 规模**（`tests/unit/test_ledger_scale.py`，直接 bulk-insert 11,000 条，绕过写路径）：
+
+| 口径 | p50 | 预算判据 |
+| --- | ---: | --- |
+| snapshot `max_entries=150` | 123.7 ms | 保留最新 150、`count-truncated==150` |
+| snapshot `max_entries=600` | 119.6 ms | 同上 |
+| bundle 600 tokens | 70.5 ms | `used≤600`、`rendered≤used`、`entries+omitted=considered` |
+
+**注意·性能债**：7.3k 时 snapshot 150 是 42.7 ms，11k 时 123.7 ms——预算正确，但读取是线性的。
+这是注入热路径的已知成本；按本计划**不在这一轮优化**，留给“决定采用 bundle/11k 语料”时再做
+（可行方向：`COUNT/SUM(length)` 聚合 + 只取最新 K 条，而不是全量读入再裁）。
+
+全量套件 **1,230 passed / 2 skipped / 1 xfailed**。做完这一轮，**停止优化/重构，转产品**：
+优先 web `maxEntries` 600→150 + 注入质量（无模型阻塞）；B2/B4/Nowledge/approval 删除需拍板。

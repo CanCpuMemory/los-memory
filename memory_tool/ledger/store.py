@@ -381,6 +381,10 @@ class Ledger:
         Returns:
             A JSON-ready dict describing what happened.
         """
+        # Read-then-write: take the write lock before the dedupe/slot reads, or two
+        # connections can both admit the same slot (two active successors were
+        # reproduced with two concurrent supersedes, 2026-12-05).
+        self._begin_write()
         project, branch, day = validate_scope(track, project, branch, day)
         project = self.resolve_project(project)
         text = canonical_content(content)
@@ -568,6 +572,10 @@ class Ledger:
         a retired fact cannot be edited back into the default recall set through a
         side door.
         """
+        # Take the write lock before reading the revision: otherwise two
+        # connections read revision N and both try N+1 (one gets a raw
+        # IntegrityError from the unique revision index).
+        self._begin_write()
         row = self._require_unit(unit_id)
         if row.state != "active":
             raise LedgerRefusedError("unit_not_active", id=unit_id, state=row.state)
@@ -619,6 +627,9 @@ class Ledger:
         The old unit keeps its revisions and gains ``superseded_by``; history is
         never rewritten, and ``expand`` still reads the retired content.
         """
+        # Same read-then-write rule as replace: without the lock, two
+        # supersedes leave two active successors for one slot.
+        self._begin_write()
         old = self._require_unit(unit_id)
         if old.state != "active":
             raise LedgerRefusedError("unit_not_active", id=unit_id, state=old.state)
