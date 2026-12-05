@@ -90,9 +90,9 @@ def register_extensions(
                 )
 
         except ImportError as e:
-            warnings.warn(f"Failed to load extension '{name}': {e}", ImportWarning)
+            warnings.warn(f"Failed to load extension '{name}': {e}", ImportWarning, stacklevel=2)
         except AttributeError as e:
-            warnings.warn(f"Extension '{name}' registration failed: {e}", ImportWarning)
+            warnings.warn(f"Extension '{name}' registration failed: {e}", ImportWarning, stacklevel=2)
 
     _extensions_loaded = True
     return registered

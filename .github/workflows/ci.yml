@@ -30,6 +30,7 @@ jobs:
           ruff check \
             --select F,B \
             memory_tool/cli.py \
+            memory_tool/daemon.py \
             memory_tool/doctor.py \
             memory_tool/sessions.py \
             memory_tool/client.py \
@@ -49,6 +50,7 @@ jobs:
             scripts/verify_los_memory_adapter.py \
             scripts/check_docs_cli_commands.py \
             scripts/measure_core_search.py \
+            scripts/bench_daemon.py \
             tests/cli/test_cli_contract.py \
             tests/cli/test_cli_basic.py \
             tests/unit/test_doctor.py \

@@ -170,6 +170,34 @@ parity 用例覆盖。回滚：`_build_parser()` 缺省行为即全量，删除 
 
 ### 7.3 当前结论
 
-- Stage A 完成；Stage B/C 仍只是设计，**不删任何代码、不上 daemon**。
+- Stage A 完成；Stage B 的**只读原型**完成（默认关闭，未接入 CLI）；Stage C 仍只是设计，**不删任何代码**。
 - 下一步（需拍板）：先做 Stage B 的**只读命令**原型 + parity/故障用例；approval 删除
   等消费者清单与迁移证据齐备后再动。
+
+
+### 7.4 Stage B 只读原型已落地（2026-12-05，默认关闭）
+
+- 代码：`memory_tool/daemon.py`；`python -m memory_tool.daemon serve --db PATH --state-dir DIR`
+  （`status` 子命令读指标）。协议一行 JSON：`{"v":1,"op":"exec","argv":[…]}` → `{rc,stdout,stderr,ms}`。
+- 范围（刻意窄）：只服务 `mem {list,expand,search,status,conflicts}`；写命令 rc=2；
+  `--db/--profile` 覆盖一律拒绝；daemon 绑定一个库；每请求走 CLI 自己的连接（外部写入下一次
+  请求可见）；请求期间 `SIGALRM` 超时返回 rc=2 且**不重放**；daemon 内 `LOS_MEMORY_QUERY_TAP=off`
+  （tap 是 CLI 埋点，不属于只读面）。
+- 安全/生命周期：Unix socket 0600 + 状态目录 0700；peer uid 必须等于自己
+  （macOS `getpeereid` 经 libc/ctypes，Python 未暴露；Linux `SO_PEERCRED`；都不支持则拒绝启动）；
+  `flock` 单实例；陈旧 socket 仅在锁内且确认是 socket/属主是自己时删除；空闲退出并删 socket。
+- 实测（`scripts/bench_daemon.py --runs 20`，7.3k units 的本机库）：
+  | 口径 | p50 | p95 |
+  | --- | ---: | ---: |
+  | daemon 服务端（响应里的 `ms`） | **1.4–1.7 ms** | 2.4 ms |
+  | daemon 端到端（Python 客户端） | 1.6–1.9 ms | 2.6 ms |
+  | 冷启动 CLI（同命令） | 72–74 ms | 78–83 ms |
+  → **服务端/端到端约 45–50x**；不是 100x（冷启动已因 Stage A 降到 74 ms，且服务端已有 ~1.6 ms 地板）。
+  结论：100x 需要调用方不经 Python 启动（Node/原生 socket 客户端），且只对 trivial 读成立。
+- 判据（`tests/unit/test_daemon_readonly.py`，**18 例**）：与直连 CLI 的 stdout/rc **逐字节**一致
+  （list/search/status）；外部写入下一次请求可见；写命令与 `--db/--profile` 被拒；socket/目录权限；
+  陈旧 socket 回收；第二实例被拒；空闲退出并删 socket；peer uid = 当前用户；无 peer 凭据时拒绝启动；
+  deadline 真的打断慢活。
+- **未做**：CLI 的 `LOS_MEMORY_DAEMON=auto` 自动接入、写请求（需要“超时=结果未知”的幂等语义）、
+  多客户端并发（当前单线程串行）、非本用户连接的端到端测试（需要 sudo/另一个 uid）、socket 路径
+  过长时的自动降级（当前明确报 `socket_path_too_long`）。

@@ -715,13 +715,30 @@ def _build_parser(extensions: set[str] | None = None) -> argparse.ArgumentParser
     return parser
 
 
+# Built parsers are stateless once constructed (argparse only reads them), so a
+# long-lived caller (the read-only daemon) can reuse one per extension set
+# instead of paying 20-50 ms per request. The key is the extension set only:
+# a process that changes MEMORY_DISABLE_EXTENSIONS mid-run is not supported and
+# would keep the parser it first built.
+_PARSER_CACHE: dict[frozenset[str] | None, argparse.ArgumentParser] = {}
+
+
+def _cached_parser(extensions: set[str] | None) -> argparse.ArgumentParser:
+    key = None if extensions is None else frozenset(extensions)
+    parser = _PARSER_CACHE.get(key)
+    if parser is None:
+        parser = _build_parser(extensions)
+        _PARSER_CACHE[key] = parser
+    return parser
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse command-line arguments."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     rewritten_argv, legacy_command = _rewrite_legacy_command_argv(raw_argv)
     extensions = _extensions_for_argv(rewritten_argv)
     started = time.perf_counter()
-    parser = _build_parser(extensions)
+    parser = _cached_parser(extensions)
     if os.environ.get("LOS_MEMORY_TIMING"):
         # One JSON line on stderr, opt-in: makes "which groups did this command
         # pay for" observable without touching stdout or the exit code.

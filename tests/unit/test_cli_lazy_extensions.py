@@ -143,24 +143,18 @@ def test_selecting_one_group_imports_exactly_that_module() -> None:
     assert result.returncode == 0, result.stderr
 
 
+def _help_output(extensions: set[str] | None, argv: list[str], capsys) -> str:
+    with pytest.raises(SystemExit):
+        cli._build_parser(extensions).parse_args(argv)
+    return capsys.readouterr().out
+
+
 def test_selective_parser_matches_the_full_parser_for_a_core_help(capsys) -> None:
     """The full parser is the control: selective registration may not change output."""
-    for extensions in (set(), None):
-        with pytest.raises(SystemExit):
-            cli._build_parser(extensions).parse_args(["mem", "--help"])
-        selective = capsys.readouterr().out
-        if extensions is None:
-            assert selective == full, "mem --help drifted between selective and full"
-        else:
-            full = selective
+    assert _help_output(set(), ["mem", "--help"], capsys) == _help_output(None, ["mem", "--help"], capsys)
 
 
 def test_selective_parser_matches_the_full_parser_for_an_extension_help(capsys) -> None:
-    for extensions in ({"knowledge"}, None):
-        with pytest.raises(SystemExit):
-            cli._build_parser(extensions).parse_args(["knowledge", "--help"])
-        selective = capsys.readouterr().out
-        if extensions is None:
-            assert selective == full, "knowledge --help drifted between selective and full"
-        else:
-            full = selective
+    assert _help_output({"knowledge"}, ["knowledge", "--help"], capsys) == _help_output(
+        None, ["knowledge", "--help"], capsys
+    )
