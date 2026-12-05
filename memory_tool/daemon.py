@@ -237,6 +237,8 @@ def _run_cli(argv: list[str]) -> tuple[int, str, str]:
     """Run the exact CLI entry point with argv, capturing output and exit code."""
     out, err = io.StringIO(), io.StringIO()
     previous = sys.argv
+    previous_auto = os.environ.get("LOS_MEMORY_DAEMON")
+    os.environ["LOS_MEMORY_DAEMON"] = "off"  # a daemon must never forward to itself
     rc = 0
     try:
         sys.argv = ["los-memory", *argv]
@@ -247,6 +249,10 @@ def _run_cli(argv: list[str]) -> tuple[int, str, str]:
         rc = code if isinstance(code, int) else (0 if code is None else 1)
     finally:
         sys.argv = previous
+        if previous_auto is None:
+            os.environ.pop("LOS_MEMORY_DAEMON", None)
+        else:
+            os.environ["LOS_MEMORY_DAEMON"] = previous_auto
     return int(rc), out.getvalue(), err.getvalue()
 
 
@@ -277,6 +283,12 @@ def _validate_request(request: object) -> tuple[str, list[str] | None]:
         raise DaemonError("argv_must_be_a_short_list")
     if not all(isinstance(item, str) and 0 < len(item) <= 4096 for item in argv):
         raise DaemonError("argv_items_must_be_strings")
+    _validate_argv_scope(argv)
+    return "exec", argv
+
+
+def _validate_argv_scope(argv: list[str]) -> tuple[str, str]:
+    """Shared by the daemon and the CLI's auto-forwarder (one rule, two callers)."""
     for item in argv:
         if item in FORBIDDEN_OVERRIDES or any(
             item.startswith(f"{flag}=") for flag in FORBIDDEN_OVERRIDES
@@ -285,7 +297,48 @@ def _validate_request(request: object) -> tuple[str, list[str] | None]:
     command, action = _command_and_action(argv)
     if action not in READ_ONLY.get(command, set()):
         raise DaemonError("read_only_daemon", f"{command} {action}")
-    return "exec", argv
+    return command, action
+
+
+def _debug(event: str, reason: str) -> None:
+    if os.environ.get("LOS_MEMORY_DAEMON_DEBUG"):
+        print(json.dumps({"daemon": event, "reason": reason}, ensure_ascii=False), file=sys.stderr)
+
+
+def maybe_forward(argv: list[str]) -> dict | None:
+    """Forward a read-only command to the daemon when LOS_MEMORY_DAEMON=auto.
+
+    Returns the daemon response, or None when the command must run in-process
+    (env off, write scope, DB override, missing socket, unreachable daemon, or a
+    daemon that unexpectedly refused the scope). Any read-only command that is
+    re-run after a transport failure is safe; a delivered response is never
+    re-run here.
+    """
+    if os.environ.get("LOS_MEMORY_DAEMON", "off").strip().lower() != "auto":
+        return None
+    try:
+        _validate_argv_scope(argv)
+    except DaemonError as exc:
+        _debug("fallback", exc.code)
+        return None
+    socket_override = os.environ.get("LOS_MEMORY_DAEMON_SOCKET") or None
+    _root, socket_file, _lock, _log = _paths(None, socket_override)
+    if not socket_file.exists():
+        _debug("fallback", "socket_absent")
+        return None
+    try:
+        response = request({"v": 1, "op": "exec", "argv": list(argv)}, socket_path=socket_override, timeout=2.0)
+    except DaemonUnavailable as exc:
+        _debug("fallback", f"unavailable:{exc}")
+        return None
+    stderr = response.get("stderr") or ""
+    if response.get("rc") == 2 and (
+        "read_only_daemon" in stderr or "db_scope_is_fixed_by_the_daemon" in stderr
+    ):
+        # The two validators disagreed; in-process execution preserves behaviour.
+        _debug("fallback", "daemon_refused_scope")
+        return None
+    return response
 
 
 def _append_log(path: Path, row: dict) -> None:

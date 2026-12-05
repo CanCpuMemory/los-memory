@@ -201,3 +201,21 @@ parity 用例覆盖。回滚：`_build_parser()` 缺省行为即全量，删除 
 - **未做**：CLI 的 `LOS_MEMORY_DAEMON=auto` 自动接入、写请求（需要“超时=结果未知”的幂等语义）、
   多客户端并发（当前单线程串行）、非本用户连接的端到端测试（需要 sudo/另一个 uid）、socket 路径
   过长时的自动降级（当前明确报 `socket_path_too_long`）。
+
+
+### 7.5 Stage B.1：`LOS_MEMORY_DAEMON=auto`（2026-12-05，默认 off）
+
+- 开关：`LOS_MEMORY_DAEMON=off|auto`（默认 off）、`LOS_MEMORY_DAEMON_SOCKET`（默认状态目录）、
+  `LOS_MEMORY_DAEMON_DEBUG=1`（把 `{"daemon":"fallback","reason":…}` 打到 stderr）。
+- `cli.main` 在 auto 时先调 `daemon.maybe_forward`：只有 daemon 白名单内的只读命令会转发；
+  写命令、`--db/--profile` 覆盖一律本地执行；socket 不存在/连不上/超时/响应异常都回退进程内；
+  **已收到响应就不再重跑**（只读命令重跑安全，但没必要）。
+- daemon 内部 `_run_cli` 强制 `LOS_MEMORY_DAEMON=off`：即使 auto 漏进 daemon 环境，也不会自递归。
+- 对 Python CLI **不是加速**：它仍付 ~48 ms 启动 + 1–2 ms IPC；auto 的价值是让真实调用者走同一条
+  daemon 路径、验证 parity，并为未来的非 Python 客户端铺路。
+- 判据（`tests/unit/test_daemon_auto.py`，**8 例**）：转发后 daemon `requests` +1 且 stdout 与
+  本地 CLI 逐字节一致；写与 `--db` 覆盖不转发；socket 缺失回退 `socket_absent`；默认 off；
+  `maybe_forward` 对写命令在碰 socket 前就拒绝；daemon 内部执行不自转发。
+- ⚠️ **事故与修复**：测试里一次 `mem add` 忘了 `--db`，写进了生产 profile 库
+  （`unit_38412d240a35`）。已用 `mem erase` 物理删除（receipt `erase_abe5d74eee61`），
+  并在测试 helper 加了机械守卫：写动作且无 `--db` 直接 `AssertionError`，不允许再静默写生产库。

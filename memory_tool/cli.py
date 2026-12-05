@@ -870,6 +870,24 @@ def _run_ledger_command(args: argparse.Namespace) -> int:
 
 def main() -> int:
     """Main entry point."""
+    # Opt-in read-only daemon path. The env check is free; the daemon module is
+    # imported only when someone actually sets LOS_MEMORY_DAEMON=auto. The
+    # forwarder validates the same read-only scope as the daemon and falls back
+    # to the in-process path on any transport problem.
+    if os.environ.get("LOS_MEMORY_DAEMON", "off").strip().lower() == "auto":
+        from .daemon import maybe_forward
+
+        forwarded = maybe_forward(list(sys.argv[1:]))
+        if forwarded is not None:
+            stdout = forwarded.get("stdout") or ""
+            stderr = forwarded.get("stderr") or ""
+            if stdout:
+                sys.stdout.write(stdout)
+                sys.stdout.flush()
+            if stderr:
+                sys.stderr.write(stderr)
+                sys.stderr.flush()
+            return int(forwarded.get("rc", 1))
     args = parse_args()
     _ensure_human_flag(args)
 
