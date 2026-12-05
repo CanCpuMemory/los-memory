@@ -233,3 +233,23 @@ parity 用例覆盖。回滚：`_build_parser()` 缺省行为即全量，删除 
 - **安全删除集 = 0**：唯一零消费者模块是 `memory_tool.schema.validator`（235 行，未导出、无测试/文档/
   importer），但外部 import 无法由静态分析证明，留给 owner 拍板；`summarize_hook` 是
   `MEMORY_LLM_HOOK` 文档化 hook，不删；approval 仍缺迁移证据（Codex 清单），不删。
+
+
+### 7.7 Stage D：属性测试矩阵（2026-12-05）
+
+新文件 `tests/unit/test_ledger_invariants.py`（Hypothesis，7 条性质，每条 20 例；全量套件里跑）：
+
+| 性质 | 防的历史缺陷 |
+| --- | --- |
+| 随机 add/replace/archive/restore 后：同 slot 至多一条 active；revision 连续 1..n；digest=sha256(content) | slot 冲突、revision 漂移 |
+| archive → restore 恒等（content/revision/digest/state） | 归档/恢复丢内容 |
+| bundle 的 `used_tokens ≤ min(max_tokens, HARD_MAX)`、`rendered ≤ used`、`entries + omitted = considered` | 预算按 body 计费 / 静默丢条 |
+| 同一语料导入两次：第二次 `created=0 / updated=0`，unit 数不变 | 导入重复（历史 4→8） |
+| merge → split：每个成员 content/revision/digest 逐字节还原，合并体 archived | 半还原 / 成员漂移 |
+| cleanup plan → apply → revert：被归档的条目全部恢复，plan_id 内容寻址 | apply 半成功 / revert 假成功 |
+| snapshot 在 `max_entries=k` 时保留**最新 k 条**（与 `list_units` 的自然顺序尾段逐 id 相等） | 2026-12-01 裁切方向错误（丢最新 470 条） |
+
+结果：**7 条全过，0 反例**（search 的召回/异常性质在 `test_ledger_properties.py`，NUL 仍是严格 xfail）。
+边界要说清：这是**随机化反例搜索**，不是证明；每条 20 例、库规模 1–12 条，覆盖的是状态机与预算，
+不覆盖并发（事务内单线程）和真实 11k 语料。下一批可加：handoff 证据链、concurrency（双连接 CAS）、
+11k 规模下的快照预算。

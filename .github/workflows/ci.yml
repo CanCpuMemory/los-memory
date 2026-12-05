@@ -60,6 +60,7 @@ jobs:
             tests/unit/test_cross_repo_reporter.py \
             tests/unit/test_ledger_boundary.py \
             tests/unit/test_ledger_store.py \
+            tests/unit/test_ledger_invariants.py \
             tests/unit/test_ledger_import.py \
             tests/unit/test_ledger_cli.py \
             tests/unit/test_ledger_snapshot.py \
