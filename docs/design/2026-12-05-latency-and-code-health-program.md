@@ -170,7 +170,7 @@ parity 用例覆盖。回滚：`_build_parser()` 缺省行为即全量，删除 
 
 ### 7.3 当前结论
 
-- Stage A 完成；Stage B 的**只读原型**完成（默认关闭，未接入 CLI）；Stage C 仍只是设计，**不删任何代码**。
+- Stage A 完成；Stage B 的**只读原型**完成（默认关闭，未接入 CLI）；Stage C 的消费者清单已完成（§7.6），**仍不删任何代码**：安全删除集为 0，approval 缺迁移证据。
 - 下一步（需拍板）：先做 Stage B 的**只读命令**原型 + parity/故障用例；approval 删除
   等消费者清单与迁移证据齐备后再动。
 
@@ -219,3 +219,17 @@ parity 用例覆盖。回滚：`_build_parser()` 缺省行为即全量，删除 
 - ⚠️ **事故与修复**：测试里一次 `mem add` 忘了 `--db`，写进了生产 profile 库
   （`unit_38412d240a35`）。已用 `mem erase` 物理删除（receipt `erase_abe5d74eee61`），
   并在测试 helper 加了机械守卫：写动作且无 `--db` 直接 `AssertionError`，不允许再静默写生产库。
+
+
+### 7.6 Stage C 证据：删除消费者清单（2026-12-05）
+
+- 工具 `scripts/deletion_manifest.py`（`--self-test 7/7`，CI quality 里跑自检）；报告
+  [`docs/reports/2026-12-05-deletion-consumer-manifest.md`](../reports/2026-12-05-deletion-consumer-manifest.md)。
+- 口径：runtime 根 = console script + 文档里的 `python -m` + `scripts/` import + MCP `shadow_mcp`；
+  解析相对导入（含 `__init__.py`）与扩展注册表的字符串动态导入。两类盲区都在第一版清单里暴露并修掉。
+- 结果：105 模块 / 37,678 行；runtime **68 / 27,243（72.30%）**、deprecated **16 / 5,610（14.89%）**、
+  documented_only 18 / 4,287、tests_only 2 / 303、unreachable 1 / 235。
+  **整模块删除上限 = 27.70%（10,435 行）**；要到 50%（18,839 行）还得再删 8,404 行运行面代码。
+- **安全删除集 = 0**：唯一零消费者模块是 `memory_tool.schema.validator`（235 行，未导出、无测试/文档/
+  importer），但外部 import 无法由静态分析证明，留给 owner 拍板；`summarize_hook` 是
+  `MEMORY_LLM_HOOK` 文档化 hook，不删；approval 仍缺迁移证据（Codex 清单），不删。

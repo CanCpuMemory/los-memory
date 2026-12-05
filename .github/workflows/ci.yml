@@ -51,6 +51,7 @@ jobs:
             scripts/check_docs_cli_commands.py \
             scripts/measure_core_search.py \
             scripts/bench_daemon.py \
+            scripts/deletion_manifest.py \
             tests/cli/test_cli_contract.py \
             tests/cli/test_cli_basic.py \
             tests/unit/test_doctor.py \
@@ -75,6 +76,10 @@ jobs:
             tests/unit/test_fts_query_fallback.py \
             tests/unit/test_service_contract_negative.py \
             tests/unit/test_service_contract_contract.py
+
+      - name: Validate the deletion manifest classifier
+        run: python scripts/deletion_manifest.py --self-test
+
 
   docs-command-lint:
     runs-on: ubuntu-latest
