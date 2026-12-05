@@ -31,6 +31,7 @@ jobs:
             --select F,B \
             memory_tool/cli.py \
             memory_tool/daemon.py \
+            memory_tool/ledger_mcp.py \
             memory_tool/doctor.py \
             memory_tool/sessions.py \
             memory_tool/client.py \
@@ -63,6 +64,7 @@ jobs:
             tests/unit/test_ledger_invariants.py \
             tests/unit/test_ledger_concurrency.py \
             tests/unit/test_ledger_scale.py \
+            tests/unit/test_ledger_mcp.py \
             tests/unit/test_ledger_import.py \
             tests/unit/test_ledger_cli.py \
             tests/unit/test_ledger_snapshot.py \
