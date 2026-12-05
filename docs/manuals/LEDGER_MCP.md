@@ -21,6 +21,18 @@ The server pins one database at startup (`--db`, else `MEMORY_SERVICE_DB`, else
 `~/.local/share/los-memory/service.sqlite3`) and **never creates it**; a missing
 ledger exits 2 instead of fabricating an empty one.
 
+## Installed (Codex, 2026-12-05)
+
+- `~/.codex/config.toml` now has `[mcp_servers.los-memory-ledger]` (backup:
+  `~/.codex/config.toml.bak-ledger-mcp-20261205`); only that block was added.
+- `[mcp_servers.nowledge-mem]` is **still present**. This is deliberate dual-track:
+  keep it until a real Codex session uses the ledger tools successfully, then remove it.
+- Direct handshake verified with the exact configured command: `initialize` returns
+  `serverInfo.name == "los-memory-ledger"`, `tools/list` returns the seven tools.
+- Codex CLI itself currently fails to load `config.toml` on an unrelated
+  `model_providers.magpie` auth conflict; that is not caused by this block and is not
+  touched here. The MCP config is parsed (`tomllib`) and the server is handshaken.
+
 ## Client config
 
 Codex (`~/.codex/config.toml`):
