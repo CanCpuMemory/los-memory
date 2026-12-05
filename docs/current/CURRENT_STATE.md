@@ -40,6 +40,33 @@ This document records the current, implemented state of `los-memory`.
 - `scripts/b6_query_forms.py` is the producer of B6's acceptance number: per form (`literal_anchor` / `short_cjk` / `conceptual`) and per source it prints the count, the gap to `--threshold` (default 30), and exits **0 satisfied / 1 still short / 2 cannot judge** (tap switched off or the path cannot be read). A missing tap file is "short", never green. The gate counts **non-`cli` sources only**: a direct CLI search is where a probe lives, so `cli` stays visible in the split but can never satisfy it, and DSH's own share is reported separately.
 - Not done yet: pairing each event with a primary-side answer (the compare queue is drained on M3), and the human spot-check of ≥20 answers.
 
+## Desktop profile memory (added 2026-12-05)
+
+- **Wired 2026-12-01**: the `desktop` profile (managed exclusively by the Electron app) carries both
+  `dsh-memory-tools` and `dsh-memory-inject` as `link:` dependencies on the dsplugins working copies,
+  with `mode: inject`, `maxEntries: 150`, `maxChars: 100000`,
+  `snapshotCommand: python3 -m memory_tool mem snapshot --json --summary-chars 80`, `timeoutMs: 6000`.
+  A profile edit reloads the plugin tree and the tools appeared on the next turn; it does **not**
+  pick up plugin JS changes, which still need a host reload. Measured rows: 150 memory / 6 user /
+  150 key entries, `chars.total 31,620` on dsfolder (the 600-entry baseline was 84,411, −62.5%).
+- **One render ledger, two budgets (2026-12-05)**: desktop (150) and web (600) write the same
+  `~/.dsh/memory-inject/renders-YYYY-MM.jsonl`. Every row written from this change on carries
+  `budget: {maxEntries, maxChars}`, and `scripts/observe.mjs`'s `bands` picks the calibration by
+  `maxEntries` (600 / 150) instead of applying the web 28–42k band to both. Rows written before the
+  change have no `budget` and make `bands` **na** (not fail) until each host reloads; a row with an
+  uncalibrated `maxEntries` is **fail**, never a silent pass. Reason: the single-band rule produced
+  `rc=1` on every 2h run from 2026-12-01 (31 failures, last 20 consecutive, only `bands` red while
+  `path-probe` still rendered 84k) — the instrument reporting a deliberate cap change as a fault.
+- **What the 2026-12-02 observation established**: `maxEntries=150` affects desktop only; a web
+  session at the same minute still received 84,411 chars. The crop direction is correct (newest
+  kept), but 97% of active memory/key entries share one import `created_at`, so the 150th/151st
+  entries tie and the cut is decided by id order: lowering the cap further only drops more old
+  import stock, not recent knowledge. `memory_bundle` was called once in 20 sessions (a self-test),
+  so a pointer+pull injection mode is not worth building yet; the lever is `maxEntries` /
+  `--summary-chars`.
+- **Pending decision**: web still runs `maxEntries: 600`. Lowering it to 150 is the measured saving
+  (~47k chars/turn); it is recorded as an open decision in `TODO.md`, not applied here.
+
 ## Product Shape
 
 - Primary runtime shape: local Python CLI and Python API backed by SQLite
@@ -233,8 +260,10 @@ This document records the current, implemented state of `los-memory`.
   verifies the unit is still archived and unchanged, then restores it. `--dry-run` rolls back and
   writes no ledger row. Live 11k plan: 3 s, `actions=0`, `review=2`. 12 tests:
   `tests/unit/test_ledger_cleanup.py`.
-- **Still open**: the desktop-profile memory surface, a write path for clients that still use
-  Nowledge, and the B2–B6 gaps (semantic recall, the LLM summary generator, read switch).
+- **Still open**: a write path for clients that still use Nowledge, the B2–B6 gaps (semantic
+  recall, the LLM summary generator, read switch), and the web profile's `maxEntries` (still 600
+  while desktop is 150 — see the desktop section below). The desktop-profile memory surface is no
+  longer open: it was wired on 2026-12-01.
 
 ## Memory hygiene (added 2026-11-03)
 
