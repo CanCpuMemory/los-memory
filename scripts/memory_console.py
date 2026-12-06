@@ -38,6 +38,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -595,6 +596,31 @@ def evaluate_alerts(state, now=None):
     return alerts
 
 
+CODEX_CONFIG = Path.home() / ".codex" / "config.toml"
+
+
+def codex_primary_url():
+    """The Nowledge target Codex's MCP is configured with, or ``None``.
+
+    Two readers of "the primary" can point at different hosts — that is how a
+    healthy local service hides a wrong target. Compared in the report instead of
+    alerting: two hosts can be legitimate (different spaces), but a mismatch must
+    be visible when someone reads the number.
+    """
+    try:
+        text = CODEX_CONFIG.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    match = re.search(r'\[mcp_servers\.nowledge-mem\][\s\S]*?\n\s*url\s*=\s*"([^"]+)"', text)
+    return match.group(1) if match else None
+
+
+def _same_target(a, b):
+    def norm(value):
+        return str(value or "").rstrip("/").removesuffix("/mcp")
+    return bool(a) and bool(b) and norm(a) == norm(b)
+
+
 def render(state, alerts=None):
     """Human report. Numbers first, then the one line that says what to do."""
     shadow_state_ = state["shadow"]
@@ -639,6 +665,13 @@ def render(state, alerts=None):
         lines.append(f"  状态        {primary.get('status')}  server "
                      f"{primary.get('server_version')} / cli {primary.get('cli_version')}"
                      f"  db {primary.get('database')}")
+        codex_url = codex_primary_url()
+        effective = primary.get("api_url")
+        if codex_url and effective:
+            verdict = "一致" if _same_target(codex_url, effective) else "不一致"
+            lines.append(f"  目标一致性  {verdict}（console {effective} / codex {codex_url}）")
+        elif not codex_url:
+            lines.append("  目标一致性  codex 未配置 nowledge-mem，无法比对")
         lines.append(f"  规模        memories {stats.get('memories')} / "
                      f"threads {stats.get('threads')} / entities {stats.get('entities')} / "
                      f"labels {stats.get('labels')}")

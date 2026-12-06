@@ -702,6 +702,38 @@ def test_render_distinguishes_an_unconfigured_cli_from_an_outage(console):
     assert "不可达" in outage_text
 
 
+def test_codex_target_parser_reads_the_mcp_url(console, monkeypatch, tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text('[mcp_servers.nowledge-mem]\nurl = "http://100.68.106.96:14242/mcp/"\n',
+                      encoding="utf-8")
+    monkeypatch.setattr(console, "CODEX_CONFIG", config)
+
+    url = console.codex_primary_url()
+
+    assert url == "http://100.68.106.96:14242/mcp/"
+    assert console._same_target(url, "http://100.68.106.96:14242") is True
+    assert console._same_target(url, "http://127.0.0.1:14242") is False
+
+
+def test_render_flags_a_target_mismatch(console, monkeypatch, tmp_path):
+    """A healthy service on the wrong host is the failure this line exists for."""
+    config = tmp_path / "config.toml"
+    config.write_text('[mcp_servers.nowledge-mem]\nurl = "http://10.0.0.2:14242/mcp/"\n',
+                      encoding="utf-8")
+    monkeypatch.setattr(console, "CODEX_CONFIG", config)
+    state = healthy_state(console, primary={"api_url": "http://10.0.0.1:14242"})
+    state["shadow"] = {"total": 1, "active": 1, "sync": {"missing": 0, "errors": [],
+                                                         "tombstones_deferred": 0},
+                       "index_state": "ready", "storage": {}, "probe_verdict": "ok",
+                       "probe_recent_rate": 1.0, "backup_age_hours": 1.0,
+                       "backup_readback_ok": True, "alert_ledger_age_hours": 0.5,
+                       "active_alerts": []}
+
+    text = console.render(state, console.evaluate_alerts(state))
+
+    assert "目标一致性  不一致" in text
+
+
 def test_render_shows_the_ledger_in_the_cutover_phase(console):
     state = healthy_state(console, write_path=cutover_write_path())
     state["shadow"] = {"total": 1, "active": 1, "sync": {"missing": 0, "errors": [],
