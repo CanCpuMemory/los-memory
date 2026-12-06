@@ -126,7 +126,9 @@ def test_summarize_reports_the_gap_to_the_gate() -> None:
     assert report["gap_total"] == 60
     assert report["by_form"]["literal_anchor"] == {
         "total": 29, "client_total": 0, "dsh": 0, "by_source": {"cli": 29},
-        "gap": 30, "satisfied": False, "dsh_satisfied": False}
+        "gap": 30, "satisfied": False, "dsh_satisfied": False,
+        "hits_known": 0, "zero_hits": 0, "missing_hits": 29,
+        "last_seen": None, "zero_rate": None, "last_seen_iso": None}
     assert report["by_form"]["conceptual"]["by_source"] == {"dsh": 31}
     assert report["by_form"]["conceptual"]["client_total"] == 31
     assert report["sources"] == {"cli": 59, "dsh": 31}
@@ -202,3 +204,25 @@ def test_read_ignores_rows_with_a_bad_timestamp(tmp_path: Path) -> None:
         encoding="utf-8")
 
     assert [row["ts"] for row in tap.read(db_path=tmp_path / "s.sqlite3")] == [2.0]
+
+
+def test_summarize_counts_zero_results_missing_hits_and_last_seen() -> None:
+    """`hits` drives a quality column; a row without it is evidence debt.
+
+    Both are counted so the zero-result ratio cannot silently treat a missing
+    count as a healthy result (the B6 report prints `zero/total`).
+    """
+    rows = [
+        {"form": "short_cjk", "source": "mcp", "query": "a", "hits": 0, "ts": 1.0},
+        {"form": "short_cjk", "source": "mcp", "query": "b", "hits": 3, "ts": 5.0},
+        {"form": "short_cjk", "source": "mcp", "query": "c", "ts": 9.0},
+    ]
+
+    entry = tap.summarize(rows, threshold=30)["by_form"]["short_cjk"]
+
+    assert entry["hits_known"] == 2
+    assert entry["zero_hits"] == 1
+    assert entry["missing_hits"] == 1
+    assert entry["zero_rate"] == 0.5
+    assert entry["last_seen"] == 9.0
+    assert entry["last_seen_iso"].endswith("+00:00")
