@@ -674,6 +674,34 @@ def test_render_includes_the_sections_and_the_alerts(console):
         assert marker in text
 
 
+def test_render_distinguishes_an_unconfigured_cli_from_an_outage(console):
+    """The text must say "cannot judge" when the client has no target.
+
+    The alert layer got a separate code on 2026-12-06; the report still printed
+    不可达 for the same state, which is the sentence a reader repeats.
+    """
+    shadow = {"total": 1, "active": 1, "sync": {"missing": 0, "errors": [],
+                                                "tombstones_deferred": 0},
+              "index_state": "ready", "storage": {}, "probe_verdict": "ok",
+              "probe_recent_rate": 1.0, "backup_age_hours": 1.0,
+              "backup_readback_ok": True, "alert_ledger_age_hours": 0.5,
+              "active_alerts": []}
+    unconfigured = healthy_state(console, primary={
+        "reachable": False,
+        "error": "cli_not_configured: nmem is using http://127.0.0.1:14242 "
+                 "because no client URL is saved yet"}, shadow=shadow)
+    outage = healthy_state(console, primary={"reachable": False, "error": "Connection refused"},
+                           shadow=shadow)
+
+    unconfigured_text = console.render(unconfigured, console.evaluate_alerts(unconfigured))
+    outage_text = console.render(outage, console.evaluate_alerts(outage))
+
+    assert "CLI 未配置" in unconfigured_text
+    assert "主库状态未知" in unconfigured_text
+    assert "不可达" not in unconfigured_text
+    assert "不可达" in outage_text
+
+
 def test_render_shows_the_ledger_in_the_cutover_phase(console):
     state = healthy_state(console, write_path=cutover_write_path())
     state["shadow"] = {"total": 1, "active": 1, "sync": {"missing": 0, "errors": [],

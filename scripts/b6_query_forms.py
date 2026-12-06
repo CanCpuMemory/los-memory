@@ -36,15 +36,23 @@ def render(report: dict) -> str:
              f"({report['events']} events, threshold {report['threshold']}/form)"]
     if not report.get("exists"):
         lines.append(f"  note: {report.get('note')}")
-    header = f"{'form':16s}{'client':>7s}{'gap':>5s}{'dsh':>6s}"
+    header = f"{'form':16s}{'client':>7s}{'gap':>5s}{'dsh':>6s}{'zero':>6s}{'last':>7s}"
     header += "".join(f"{source:>8s}" for source in sources)
     header += "  gate"
     lines.append(header)
     for form, entry in report["by_form"].items():
         line = f"{form:16s}{entry['client_total']:>7d}{entry['gap']:>5d}{entry['dsh']:>6d}"
+        zero = "-" if not entry.get("hits_known") else f"{entry['zero_hits']}/{entry['hits_known']}"
+        last = (entry.get("last_seen_iso") or "")[5:10] or "-"
+        line += f"{zero:>6s}{last:>7s}"
         line += "".join(f"{entry['by_source'].get(source, 0):>8d}" for source in sources)
         line += "  " + ("ok" if entry["satisfied"] else "short")
         lines.append(line)
+    lines.append("  zero = rows with hits=0 / rows that carry a hits count "
+                 "(a row without hits is evidence debt, not a zero)")
+    lines.append("  pairing with compare: " + (
+        "N/A（tap→compare 桥未接；不要拿两本台账的总行数相除）"
+        if not report.get("pairing", {}).get("available") else "available"))
     if report["unknown_form"]:
         lines.append(f"unknown form: {report['unknown_form']} events "
                      f"(classifier unavailable; they do not count toward any form)")

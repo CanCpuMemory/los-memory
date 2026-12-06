@@ -229,7 +229,12 @@ def summarize(rows: list[dict[str, Any]], *, threshold: int = 30) -> dict[str, A
     """
     by_form: dict[str, dict[str, Any]] = {
         form: {"total": 0, "client_total": 0, "dsh": 0, "by_source": {},
-               "gap": threshold, "satisfied": False, "dsh_satisfied": False}
+               "gap": threshold, "satisfied": False, "dsh_satisfied": False,
+               # "Did the query return anything" is only meaningful for the rows
+               # that carry `hits`; a row without it is a gap in the evidence, not
+               # a zero. Both are counted so the ratio cannot hide the missing set.
+               "hits_known": 0, "zero_hits": 0, "missing_hits": 0,
+               "last_seen": None}
         for form in FORMS
     }
     unknown = 0
@@ -251,6 +256,22 @@ def summarize(rows: list[dict[str, Any]], *, threshold: int = 30) -> dict[str, A
         entry["gap"] = max(0, threshold - entry["client_total"])
         entry["satisfied"] = entry["client_total"] >= threshold
         entry["dsh_satisfied"] = entry["dsh"] >= threshold
+        hits = row.get("hits")
+        if isinstance(hits, int) and not isinstance(hits, bool):
+            entry["hits_known"] += 1
+            if hits == 0:
+                entry["zero_hits"] += 1
+        else:
+            entry["missing_hits"] += 1
+        stamp = _ts(row)
+        if stamp is not None and (entry["last_seen"] is None or stamp > entry["last_seen"]):
+            entry["last_seen"] = stamp
+    for entry in by_form.values():
+        known = entry["hits_known"]
+        entry["zero_rate"] = round(entry["zero_hits"] / known, 3) if known else None
+        entry["last_seen_iso"] = (
+            datetime.datetime.fromtimestamp(entry["last_seen"], datetime.timezone.utc)
+            .isoformat(timespec="seconds") if entry["last_seen"] is not None else None)
     return {
         "events": len(rows),
         "threshold": threshold,
@@ -260,4 +281,11 @@ def summarize(rows: list[dict[str, Any]], *, threshold: int = 30) -> dict[str, A
         "satisfied": all(entry["satisfied"] for entry in by_form.values()),
         "dsh_satisfied": all(entry["dsh_satisfied"] for entry in by_form.values()),
         "gap_total": sum(entry["gap"] for entry in by_form.values()),
+        # These two columns would make the gate a quality gate rather than a
+        # sample gate. Neither bridge exists yet, so they are reported as
+        # unavailable instead of being computed from two unrelated ledgers.
+        "pairing": {"available": False,
+                    "reason": "tap→compare bridge not built; do not divide two ledgers' totals"},
+        "human_review": {"available": False,
+                         "reason": "no reviewer ledger is linked to the tap yet"},
     }

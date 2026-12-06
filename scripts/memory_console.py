@@ -624,7 +624,16 @@ def render(state, alerts=None):
     lines.append("")
     lines.append("[主库 / Nowledge]")
     if not primary.get("reachable"):
-        lines.append(f"  不可达      {primary.get('error')}")
+        error = str(primary.get("error") or "")
+        # "I cannot judge" and "it is down" are different sentences. Before
+        # 2026-12-06 both printed as 不可达, which is how a missing client config
+        # read as a five-day outage.
+        if error.startswith("cli_not_configured"):
+            lines.append(f"  CLI 未配置  主库状态未知；{error.split(': ', 1)[-1]}")
+        elif error.startswith("cli_missing"):
+            lines.append(f"  判不了      {error}")
+        else:
+            lines.append(f"  不可达      {error}")
     else:
         stats = primary.get("stats") or {}
         lines.append(f"  状态        {primary.get('status')}  server "
