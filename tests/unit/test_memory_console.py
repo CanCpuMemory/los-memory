@@ -32,6 +32,7 @@ DECLARED_CODES = {
     "shadow_alert_stale",
     "primary_unreachable",
     "primary_cli_missing",
+    "cli_not_configured",
     "primary_unhealthy",
     "primary_embedding_degraded",
     "primary_reviews_pending",
@@ -165,6 +166,68 @@ def test_missing_cli_is_its_own_code_not_a_primary_outage(console):
 
     assert [alert["code"] for alert in alerts] == ["primary_cli_missing"]
     assert "not on PATH" in alerts[0]["detail"]
+
+
+def test_unconfigured_client_is_its_own_code_not_an_outage(console):
+    """A missing client URL must not be reported as the primary being down.
+
+    Measured 2026-12-06: `~/.nowledge-mem/config.json` was absent, `nmem` fell
+    back to `http://127.0.0.1:14242`, and the alert said `primary_unreachable`
+    for five days while the real primary answered 401 on another address.
+    """
+    state = healthy_state(console, primary={
+        "reachable": False,
+        "error": "cli_not_configured: nmem is using http://127.0.0.1:14242 because no "
+                 "client URL is saved yet (/home/operator/.nowledge-mem/config.json); "
+                 "configure it with `nmem config set --url <primary> --api-key <key>`"})
+
+    alerts = console.evaluate_alerts(state)
+
+    assert [alert["code"] for alert in alerts] == ["cli_not_configured"]
+    assert "no client URL is saved" in alerts[0]["detail"]
+    assert "primary_unreachable" not in alerts[0]["detail"]
+
+
+def test_primary_state_classifies_a_default_client_url(console, monkeypatch):
+    """`primary_state` asks the CLI which URL it used before blaming the primary."""
+    calls = []
+
+    def fake_run(args, timeout=30):
+        calls.append(list(args))
+        if args[:2] == ["status", "-j"]:
+            return None, "connecting to http://127.0.0.1:14242: Connection refused"
+        if args[:2] == ["config", "show"]:
+            return {"configFile": "/home/operator/.nowledge-mem/config.json",
+                    "effective": {"apiUrl": "http://127.0.0.1:14242",
+                                  "apiUrlSource": "default", "apiKeyConfigured": False}}, None
+        raise AssertionError(f"unexpected nmem call: {args}")
+
+    monkeypatch.setattr(console, "run_nmem", fake_run)
+
+    state = console.primary_state()
+
+    assert state["reachable"] is False
+    assert state["error"].startswith("cli_not_configured")
+    assert ["status", "-j"] in calls and ["config", "show", "-j"] in calls
+
+
+def test_primary_state_keeps_unreachable_when_client_is_configured(console, monkeypatch):
+    """A configured client that cannot reach its primary is still a real outage."""
+    def fake_run(args, timeout=30):
+        if args[:2] == ["status", "-j"]:
+            return None, "connection refused"
+        if args[:2] == ["config", "show"]:
+            return {"configFile": "/home/operator/.nowledge-mem/config.json",
+                    "effective": {"apiUrl": "http://100.68.106.96:14242",
+                                  "apiUrlSource": "config", "apiKeyConfigured": True}}, None
+        raise AssertionError(f"unexpected nmem call: {args}")
+
+    monkeypatch.setattr(console, "run_nmem", fake_run)
+
+    state = console.primary_state()
+
+    assert state["reachable"] is False
+    assert state["error"] == "connection refused"
 
 
 def test_run_nmem_classifies_a_missing_binary(console, monkeypatch):
@@ -491,6 +554,10 @@ def test_every_declared_code_has_a_firing_test(console):
     fired |= codes_for(console, healthy_state(console, primary={"reachable": False}))
     fired |= codes_for(console, healthy_state(console, primary={
         "reachable": False, "error": "cli_missing: 'nmem' is not on PATH"}))
+    fired |= codes_for(console, healthy_state(console, primary={
+        "reachable": False,
+        "error": "cli_not_configured: nmem is using http://127.0.0.1:14242 because "
+                 "no client URL is saved yet; configure it with `nmem config set`"}))
     fired |= codes_for(console, healthy_state(console, primary={"status": "bad"}))
     fired |= codes_for(console, healthy_state(console, primary={"embedding_degraded": True}))
     fired |= codes_for(console, healthy_state(console, primary={

@@ -188,3 +188,36 @@ def test_missing_database_fails_fast(tmp_path: Path) -> None:
     assert result.returncode == 2
     assert "cannot open" in result.stderr
     assert not missing.exists(), "the MCP server must not create a ledger"
+
+
+def test_mcp_search_records_a_query_tap_event(tmp_path: Path) -> None:
+    """A client's search must be visible to B6's per-source gate.
+
+    The tap was CLI-only: `mem search` wrote it, MCP's `memory_search` did not, so
+    B6 could only ever see source=cli (measured 2026-12-06: 2 events, 0 clients).
+    """
+    db = str(tmp_path / "ledger.sqlite3")
+    conn = open_conn(tmp_path / "ledger.sqlite3")
+    try:
+        payload(call(conn, "memory_add", {"track": "memory", "content": "端口 10090"}))
+        payload(call(conn, "memory_search", {"query": "10090"}, db_path=db))
+
+        rows = [json.loads(line) for line in
+                (tmp_path / "query-tap.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert rows, "MCP search wrote no tap event"
+        assert rows[-1]["source"] == "mcp"
+        assert rows[-1]["query"] == "10090"
+        assert rows[-1]["hits"] >= 1
+    finally:
+        conn.close()
+
+
+def test_mcp_search_without_a_db_path_does_not_touch_the_operator_tap(tmp_path: Path) -> None:
+    """A fixture must not derive a tap path from the operator's home directory."""
+    conn = open_conn(tmp_path / "ledger.sqlite3")
+    try:
+        payload(call(conn, "memory_add", {"track": "memory", "content": "端口 10090"}))
+        payload(call(conn, "memory_search", {"query": "10090"}))
+        assert not (tmp_path / "query-tap.jsonl").exists()
+    finally:
+        conn.close()

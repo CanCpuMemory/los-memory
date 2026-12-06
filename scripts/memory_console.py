@@ -131,6 +131,29 @@ def run_nmem(args, timeout=NMEM_TIMEOUT_SECONDS):
         return None, f"unparsable JSON: {error}"[:200]
 
 
+def client_config_hint():
+    """Distinguish an unconfigured client from a real primary outage.
+
+    Measured 2026-12-06: `~/.nowledge-mem/config.json` was missing, so `nmem`
+    fell back to `http://127.0.0.1:14242` and every status call failed with
+    "Connection refused" — while the real primary was up on another address.
+    The alert said `primary_unreachable`, which reads as an outage and sent the
+    reader to the wrong machine. Ask the CLI what URL it is actually using; a
+    default source means the client, not the primary, is what needs fixing.
+    """
+    payload, _ = run_nmem(["config", "show", "-j"], timeout=10)
+    if payload is None:
+        return None
+    effective = payload.get("effective") or {}
+    if effective.get("apiUrlSource") != "default":
+        return None
+    url = effective.get("apiUrl") or "the built-in default"
+    config_file = payload.get("configFile") or "the client config file"
+    return (f"nmem is using {url} because no client URL is saved yet "
+            f"({config_file}); configure it with "
+            f"`nmem config set --url <primary> --api-key <key>`")
+
+
 def primary_state():
     """Primary health: reachability, versions, and the review inbox.
 
@@ -140,6 +163,9 @@ def primary_state():
     """
     status, error = run_nmem(["status", "-j"])
     if status is None:
+        hint = client_config_hint()
+        if hint:
+            return {"reachable": False, "error": f"cli_not_configured: {hint}"}
         return {"reachable": False, "error": error}
     state = {
         "reachable": True,
@@ -467,6 +493,9 @@ def evaluate_alerts(state, now=None):
         if error.startswith("cli_missing"):
             alerts.append({"code": "primary_cli_missing", "severity": "high",
                            "detail": f"cannot inspect the primary at all: {error}"})
+        elif error.startswith("cli_not_configured"):
+            alerts.append({"code": "cli_not_configured", "severity": "high",
+                           "detail": error.split(": ", 1)[-1]})
         else:
             alerts.append({"code": "primary_unreachable", "severity": "high",
                            "detail": f"nmem status failed: {error}"})

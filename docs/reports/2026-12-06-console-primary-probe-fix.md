@@ -55,6 +55,9 @@ chmod 600 ~/.nowledge-mem/config.json     # 实测已是 -rw-------
 - 残留：两条 medium 告警是**真实的**维护压力（backlog 3,422、增长接近上限），不要当噪声抑制；
   处置见 scorecard §4 第 8 项（人工参与/提额）。
 - 回滚：`nmem config client clear`（或删除 `~/.nowledge-mem/config.json`），行为回到 12-06 之前。
-- 防复发（未做，建议）：给 `memory_console.py` 的 `run_nmem()` 加一条“配置缺失 ⇒ 告警文案改成
-  `cli_not_configured`，不要报 `primary_unreachable`”——现在这条假红把“本机没配好”说成了“主库挂了”，
-  正是“把没读到当成没有”的形态。
+- 防复发（**2026-12-06 已做**）：`primary_state()` 在 `nmem status` 失败后会再问一次
+  `nmem config show -j`；若 `effective.apiUrlSource == "default"`（即本机没有保存地址），
+  错误前缀改为 `cli_not_configured`，`evaluate_alerts()` 发出**独立告警码** `cli_not_configured`
+  （detail 直接给修复命令），不再报 `primary_unreachable`。回归在
+  `tests/unit/test_memory_console.py`：新增 3 例（未配置 / 已配置但真不可达 / `primary_state` 先问
+  再判），并把它加进 `DECLARED_CODES` 的“每个码必须有开火测试”守卫。

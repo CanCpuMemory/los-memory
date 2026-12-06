@@ -103,6 +103,7 @@ Nowledge 仍然是其他客户端的正式主库，B2 的语义召回在现网 1
 | Nowledge 主库 | backlog 3,833，增长 189.77/天 | **backlog 3,422**（cleanup 161 / relation 3,261），增长 **112.63/天**，审核上限 135/天 | 压力从“超限”降为“临界内”，仍 high |
 | 主库探活 | 未记 | **曾连续 5 天假红**（12-01 19:40 → 12-06 12:42，37 条 `primary_unreachable`）：本机 `nmem` CLI 缺 `~/.nowledge-mem/config.json`，探活打到 `127.0.0.1:14242`；真实主库 `100.68.106.96:14242` 活着（401）。已修（配置 client + key），见 [`2026-12-06-console-primary-probe-fix.md`](./2026-12-06-console-primary-probe-fix.md) | 假红已清；`primary_reviews_pending` / `primary_review_backlog` 两条中等级别告警仍在，属真实维护压力 |
 | 桌面 profile | 记忆工具已接，注入面待观察 | 注入 600→150 条（首轮 84,411→31,620 字符）后无新结论 | 按 **#5 缺口已关闭**处理，但仍缺 14 天观测 |
+| B6 采集面 | 未启动（compare 2 条） | `query-tap.jsonl` 只有 **2 条、全 `source=cli`、形态 `short_cjk`**；`b6_query_forms.py` 报 **0 条 client**（门槛 30/形态，缺 90） | **不是“再等等”**：DSH 的记忆工具只在带 `filter` 时走 `mem search`（`dsplugins/dsh-memory-tools/lib/memory-tool.js:375`），无 filter 走 list ⇒ 不产生事件；今天起 MCP 的 `memory_search` 也写 tap（`source=mcp`）；os-seams 走 `LOS_MEMORY_SOURCE=os-seams`。下一步要定“真实查询”是否只算 search |
 
 **本轮不改颜色**：B2 仍红（0.190）、B6/B7 仍未启动、`safe-delete set = 0`；这三条是 12-05 那批
 （MCP/daemon/懒注册/属性测试/删除清单）没有触及的面 —— 它们改的是**读延迟与可验证性**，不是召回质量。

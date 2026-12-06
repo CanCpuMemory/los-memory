@@ -216,13 +216,34 @@ def _status(conn, db_path: str) -> dict[str, Any]:
 
 def _call_tool(ledger: Ledger, name: str, arguments: dict[str, Any], db_path: str) -> Any:
     if name == "memory_search":
-        return ledger.search(
+        result = ledger.search(
             arguments["query"],
             limit=arguments.get("limit", 10),
             track=arguments.get("track"),
             project=arguments.get("project"),
             include_archived=arguments.get("include_archived", False),
         )
+        # B6 collects "real queries" per form and per source from the tap. The
+        # CLI writes it; without this line an MCP client's searches are invisible
+        # and the gate can only ever see `cli` events (measured 2026-12-06: 2
+        # events, 0 from any client). Skipped when `db_path` is empty so a
+        # fixture cannot derive a path from the operator's home directory.
+        if db_path:
+            try:
+                from .ledger import tap as query_tap
+
+                query_tap.record(
+                    arguments["query"],
+                    source="mcp",
+                    db_path=db_path,
+                    track=arguments.get("track"),
+                    project=arguments.get("project"),
+                    hits=len(result.get("results") or []),
+                    mode=(result.get("meta") or {}).get("mode"),
+                )
+            except Exception:  # noqa: BLE001 - a tap failure must not fail a search
+                pass
+        return result
     if name == "memory_list":
         rows = ledger.list_units(
             track=arguments.get("track"),
