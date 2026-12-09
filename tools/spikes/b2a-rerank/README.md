@@ -117,8 +117,8 @@ best@20 below 0.70 / 0.85; paraphrase subclass 0.2).
   0.381 recall@5, 0.290 MRR@10 and 0.476 best@20: a real gain, still below 0.50.
   The English queries were manual upper-bound inputs; the offline Argos zh→en
   model was too weak on technical terms to be a deployable substitute.
-- The lexical prefix stayed byte-identical in the 40-case check, and literal
-  recall@5 was unchanged at 0.9.
+- The `auto` fast path kept the lexical prefix byte-identical in the 40-case
+  check, with literal recall@5 1.0; RRF was confined to the semantic branch.
 
 The full table, case-level ranks, and the reasons the remaining gap is a
 reranker/query-rewrite problem rather than a bigger embedding model are in

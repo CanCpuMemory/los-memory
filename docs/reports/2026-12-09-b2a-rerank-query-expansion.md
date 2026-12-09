@@ -207,7 +207,7 @@ MRR 也是 0.700，但语义 recall 没变；RRF+sentence 把 recall 抬到 0.70
 RRF 的 12 个前缀违规是重排的预期副作用，不能直接作为生产默认。auto + Jina CE 的 MRR 仍是
 0.700，但 best@20 从 0.75 降到 0.70，所以 CE 只保留为语义分支的诊断，不作为默认。
 
-修正后的 40 例 CE 重跑确认 MRR **0.7167**，但语义 recall **0.675**、best@20 **0.75**、
+强制 lexical-fill + Jina CE 的诊断重跑确认 MRR **0.7167**，但语义 recall **0.675**、best@20 **0.75**、
 改写子类 **0.2** 没变。按 clean baseline，**40 例门槛仍是红的**；21 例的 +0.19 recall
 没有平移到 40 例的语义 recall。CE 只作为语义分支的候选，不改变 literal fast path。
 
