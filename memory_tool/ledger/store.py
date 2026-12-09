@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from . import admission
+from . import admission, receipts
 from .evolve_md import parse_entry
 from .schema import (
     BRANCH_SCOPED_TRACKS,
@@ -33,7 +33,10 @@ from .schema import (
     SCOPE_SEPARATOR,
     STATES,
     TRACKS,
+    IdempotencyConflictError,
     LedgerRefusedError,
+    RetractedRecordError,
+    RevisionConflictError,
 )
 
 __all__ = ["Ledger", "utc_now"]
@@ -197,6 +200,7 @@ class LedgerRow:
     revision_id: str
     digest: str
     content: str
+    retracted_at: str | None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> LedgerRow:
@@ -219,6 +223,7 @@ class LedgerRow:
             revision_id=row["revision_id"],
             digest=row["digest"],
             content=row["content"],
+            retracted_at=row["retracted_at"],
         )
 
     def brief(self, excerpt: int = 160) -> dict[str, Any]:
@@ -228,7 +233,7 @@ class LedgerRow:
             "track": self.track,
             "project": self.project,
             "branch": self.branch,
-            "state": self.state,
+            "state": "retracted" if self.retracted_at else self.state,
             "slot": self.slot,
             "superseded_by": self.superseded_by,
             "day": self.day,
@@ -236,6 +241,8 @@ class LedgerRow:
             "origin": self.origin,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "retracted_at": self.retracted_at,
+            "retracted": self.retracted_at is not None,
             "excerpt": _excerpt(self.content, excerpt),
         }
 
@@ -258,7 +265,10 @@ class Ledger:
     """Writable memory ledger bound to one open SQLite connection."""
 
     def __init__(
-        self, conn: sqlite3.Connection, project_slugs: dict[str, str] | None = None
+        self,
+        conn: sqlite3.Connection,
+        project_slugs: dict[str, str] | None = None,
+        record_receipts: bool = True,
     ) -> None:
         """Bind the ledger to an open, schema-initialised connection.
 
@@ -269,10 +279,15 @@ class Ledger:
                 a project-scoped unit is always the evolve hash, so the same fact
                 cannot end up addressable under two names depending on which flags an
                 import used.
+            record_receipts: Whether write methods mint receipts.  The importer
+                turns this off: 6,700 historical entries are not 6,700 client
+                write attempts, and a receipt per entry would double the import
+                write volume for no client that will ever read it.
         """
         self.conn = conn
         self.project_slugs = dict(project_slugs or {})
         self._slug_to_hash = {slug: digest for digest, slug in self.project_slugs.items()}
+        self.record_receipts = bool(record_receipts)
 
     def resolve_project(self, project: str | None) -> str | None:
         """Resolve a project reference (hash or registry key) to the stored identity."""
@@ -304,6 +319,219 @@ class Ledger:
             aliases.append(raw)
         return aliases
 
+    # --------------------------------------------------------- write receipts
+
+    def _attach_receipt(self, result: dict[str, Any], receipt: dict[str, Any]) -> dict[str, Any]:
+        """Attach a receipt to a write result without nesting it inside itself."""
+        result["receipt_id"] = receipt["receipt_id"]
+        result["receipt"] = receipt
+        return result
+
+    def _replay(
+        self,
+        operation: str,
+        client_event_id: str | None,
+        payload: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Return the stored result for a replayed key, or ``None``.
+
+        A key reused with a different payload is refused here, before any unit,
+        revision or event is touched.  ``server_seq`` in the refusal is the
+        stored receipt's event id, so the caller can point at the write that
+        already owns the key.
+        """
+        if client_event_id is None:
+            return None
+        stored = receipts.find_receipt(self.conn, client_event_id)
+        if stored is None:
+            return None
+        submitted_hash = receipts.payload_hash(payload)
+        if stored["operation"] != operation or stored["payload_hash"] != submitted_hash:
+            raise IdempotencyConflictError(
+                "the idempotency key was already used with a different payload; "
+                "nothing was overwritten",
+                client_event_id=client_event_id,
+                stored_operation=stored["operation"],
+                submitted_operation=operation,
+                stored_payload_hash=stored["payload_hash"],
+                submitted_payload_hash=submitted_hash,
+                stored_receipt=stored,
+            )
+        detail = stored.get("detail") or {}
+        # A refused revision conflict is an exception at the live call site.  A
+        # replay must return the same refusal (exit 1 / HTTP 409), not a success
+        # shape with only a receipt: the original base revision is still stale.
+        if stored.get("state") == "refused" and detail.get("reason") == "revision_conflict":
+            raise RevisionConflictError(
+                "the base revision is no longer current; nothing was merged or overwritten "
+                "(replayed refusal)",
+                current_revision=detail.get("current_revision"),
+                current_revision_id=detail.get("current_revision_id"),
+                base_revision=detail.get("base_revision"),
+                conflict_event_id=detail.get("conflict_event_id"),
+                receipt=stored,
+                replayed=True,
+            )
+        original = detail.get("result") if isinstance(detail, dict) else None
+        replayed = dict(original) if isinstance(original, dict) else {}
+        replayed["replayed"] = True
+        return self._attach_receipt(replayed, stored)
+
+    def _record(
+        self,
+        *,
+        operation: str,
+        payload: dict[str, Any],
+        now: str,
+        state: str = "accepted",
+        client_event_id: str | None = None,
+        canonical: bool = True,
+        lexical: bool = False,
+        semantic: bool = False,
+        graph: bool = False,
+        event_id: int | None = None,
+        unit_id: str | None = None,
+        revision_id: str | None = None,
+        detail: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+        jobs: Sequence[dict[str, Any]] = (),
+        receipt_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Record one receipt (and its projection jobs) inside the write transaction."""
+        if not self.record_receipts:
+            return {}
+        stored_detail = dict(detail or {})
+        if result is not None:
+            stored_detail["result"] = {
+                key: value for key, value in result.items() if key not in ("receipt", "receipt_id")
+            }
+        receipt = receipts.insert_receipt(
+            self.conn,
+            operation=operation,
+            payload=payload,
+            now=now,
+            state=state,
+            client_event_id=client_event_id,
+            canonical_committed=canonical,
+            lexical_ready=lexical,
+            semantic_ready=semantic,
+            graph_ready=graph,
+            event_id=event_id,
+            unit_id=unit_id,
+            revision_id=revision_id,
+            detail=stored_detail,
+            receipt_id=receipt_id,
+        )
+        for job in jobs:
+            receipts.insert_job(
+                self.conn,
+                receipt_id=receipt["receipt_id"],
+                operation=str(job["operation"]),
+                idempotency_key=str(job["key"]),
+                now=now,
+                target=job.get("target"),
+                state=str(job.get("state", "done")),
+                detail=job.get("detail"),
+            )
+        if result is not None:
+            self._attach_receipt(result, receipt)
+        return receipt
+
+    def _receipt_payload(self, **fields: Any) -> dict[str, Any]:
+        """Canonical client payload for idempotency (opaque values are hashed)."""
+        return dict(fields)
+
+    def _base_revision_matches(
+        self, row: LedgerRow, base_revision: str | int | None
+    ) -> bool:
+        """Whether ``base_revision`` names this unit's current revision.
+
+        Both the numeric revision and the opaque ``revision_id`` are accepted:
+        the CLI exposes the number, while the MCP client already holds ids.
+        """
+        if base_revision is None:
+            return True
+        text = str(base_revision).strip()
+        if not text:
+            return False
+        if text == row.revision_id:
+            return True
+        return bool(text.isdigit() and int(text) == row.revision)
+
+    def _revision_conflict(
+        self,
+        *,
+        operation: str = "memory.revise",
+        unit_id: str,
+        row: LedgerRow,
+        base_revision: str | int | None,
+        text: str,
+        digest: str,
+        actor: str,
+        now: str,
+        receipt_payload: dict[str, Any],
+        client_event_id: str | None,
+    ) -> None:
+        """Record the losing proposal, then refuse with the current revision.
+
+        The proposal is kept as an event (not as a revision): it is evidence a
+        reviewer can inspect, while ``current_revision`` stays the only head.
+        """
+        event_id = self._event(
+            "revision_conflict",
+            unit_id,
+            None,
+            actor,
+            now,
+            {
+                "base_revision": None if base_revision is None else str(base_revision),
+                "current_revision": row.revision,
+                "current_revision_id": row.revision_id,
+                "submitted_content": text,
+                "submitted_digest": digest,
+            },
+        )
+        receipt = self._record(
+            operation=operation,
+            payload=receipt_payload,
+            now=now,
+            state="refused",
+            client_event_id=client_event_id,
+            event_id=event_id,
+            canonical=True,
+            unit_id=unit_id,
+            revision_id=row.revision_id,
+            detail={
+                "reason": "revision_conflict",
+                "base_revision": None if base_revision is None else str(base_revision),
+                "current_revision": row.revision,
+                "current_revision_id": row.revision_id,
+                "conflict_event_id": event_id,
+            },
+            # Keep a stable result in the receipt itself: a same-key/same-payload
+            # retry must be able to name the refused write (id/changed/reason),
+            # even though the retry still raises RevisionConflictError.
+            result={
+                "id": unit_id,
+                "created": False,
+                "changed": False,
+                "refused": True,
+                "reason": "revision_conflict",
+                "base_revision": None if base_revision is None else str(base_revision),
+                "current_revision": row.revision,
+                "current_revision_id": row.revision_id,
+                "conflict_event_id": event_id,
+            },
+        )
+        raise RevisionConflictError(
+            "the base revision is no longer current; nothing was merged or overwritten",
+            current_revision=row.revision,
+            current_revision_id=row.revision_id,
+            base_revision=None if base_revision is None else str(base_revision),
+            conflict_event_id=event_id,
+            receipt=receipt,
+        )
+
     # ------------------------------------------------------------------ writes
 
     @contextmanager
@@ -313,6 +541,11 @@ class Ledger:
         ``SAVEPOINT`` is used rather than ``BEGIN`` because the driver may already
         be inside an implicit transaction; rolling back to the savepoint is what
         makes ``--dry-run`` a real "wrote nothing" guarantee instead of a claim.
+
+        A conflict whose refusal receipt is itself the audit trail (a stale
+        ``base_revision``) marks the exception ``keep_audit``: the audit event and
+        the refused receipt commit, then the exception propagates.  A dry run
+        still rolls the savepoint back, so ``--dry-run`` writes nothing.
         """
         if dry_run:
             self.conn.execute("SAVEPOINT ledger_dry_run")
@@ -325,8 +558,11 @@ class Ledger:
         try:
             yield
             self.conn.commit()
-        except BaseException:
-            self.conn.rollback()
+        except BaseException as exc:
+            if getattr(exc, "keep_audit", False):
+                self.conn.commit()
+            else:
+                self.conn.rollback()
             raise
 
     def add(
@@ -346,6 +582,7 @@ class Ledger:
         dedupe: bool = True,
         asserted_at: str | None = None,
         on_conflict: str = "auto",
+        client_event_id: str | None = None,
     ) -> dict[str, Any]:
         """Create a unit (or update the unit identified by ``origin_key``).
 
@@ -378,13 +615,42 @@ class Ledger:
         A slot behaves like evolve's ``[slot:]``: activating a slot deactivates
         whatever else was active in that slot *in the same scope*.
 
+        ``client_event_id`` is the optional idempotency key (B3).  A replay with
+        the same canonical payload returns the stored receipt and result; the
+        same key with a different payload raises
+        :class:`~memory_tool.ledger.schema.IdempotencyConflictError` and writes
+        nothing.  Absent keys keep the legacy behaviour (content dedupe still
+        applies, but a retry of a *different* body is a new write).
+
         Returns:
             A JSON-ready dict describing what happened.
         """
+        client_event_id = receipts.normalize_client_event_id(client_event_id)
+        # The hash is built from the *submitted* values, before server defaults
+        # (daily's day) or project-slug resolution, so a retry is compared to the
+        # request the client actually made.
+        receipt_payload = self._receipt_payload(
+            track=track,
+            content=content,
+            project=project,
+            branch=branch,
+            slot=slot,
+            day=day,
+            claim_status=claim_status,
+            origin=origin,
+            origin_key=origin_key,
+            actor=actor,
+            asserted_at=asserted_at,
+            on_conflict=on_conflict,
+            payload=payload,
+        )
         # Read-then-write: take the write lock before the dedupe/slot reads, or two
         # connections can both admit the same slot (two active successors were
         # reproduced with two concurrent supersedes, 2026-12-05).
         self._begin_write()
+        replayed = self._replay("memory.add", client_event_id, receipt_payload)
+        if replayed is not None:
+            return replayed
         project, branch, day = validate_scope(track, project, branch, day)
         project = self.resolve_project(project)
         text = canonical_content(content)
@@ -397,13 +663,21 @@ class Ledger:
             existing = self._by_origin_key(origin_key)
             if existing is not None:
                 return self._update_existing(
-                    existing, text, digest, claim_status, actor, now, payload
+                    existing,
+                    text,
+                    digest,
+                    claim_status,
+                    actor,
+                    now,
+                    payload,
+                    client_event_id=client_event_id,
+                    receipt_payload=receipt_payload,
                 )
 
         if dedupe:
             duplicate = self._find_active_duplicate(scope_key, digest)
             if duplicate is not None:
-                self._event(
+                event_id = self._event(
                     "add_deduped",
                     duplicate.id,
                     None,
@@ -411,7 +685,7 @@ class Ledger:
                     now,
                     {"digest": digest, "scope_key": scope_key, **(payload or {})},
                 )
-                return {
+                result = {
                     "id": duplicate.id,
                     "created": False,
                     "deduped": True,
@@ -424,6 +698,27 @@ class Ledger:
                     "state": duplicate.state,
                     "revision": duplicate.revision,
                 }
+                self._record(
+                    operation="memory.add",
+                    payload=receipt_payload,
+                    now=now,
+                    client_event_id=client_event_id,
+                    event_id=event_id,
+                    unit_id=duplicate.id,
+                    revision_id=duplicate.revision_id,
+                    lexical=True,
+                    detail={"outcome": "deduped", "digest": digest},
+                    result=result,
+                    jobs=[
+                        {
+                            "operation": "project.index",
+                            "key": f"project.index:{duplicate.id}:{duplicate.revision_id}",
+                            "target": duplicate.id,
+                            "detail": {"mode": "reused"},
+                        }
+                    ],
+                )
+                return result
 
         # ── 准入：写入自由，只有 slot 冲突才判（见 memory_tool/ledger/admission.py）
         if on_conflict not in ("auto", "escalate", "reject", "append"):
@@ -446,12 +741,12 @@ class Ledger:
         if decision.action == "dedupe" and not dedupe:
             decision = admission.Decision("append", "duplicate_ignored")
         if decision.action == "block":
-            self._event(
+            event_id = self._event(
                 "add_blocked", None, None, actor, now,
                 {"track": track, "scope_key": scope_key, "digest": digest,
                  "reason": decision.reason, "detail": dict(decision.detail or {})},
             )
-            return {
+            result = {
                 "admitted": False,
                 "action": "block",
                 "reason": "sensitive_content_refused",
@@ -459,14 +754,29 @@ class Ledger:
                 "hint": "remove the secret (or split it out) before writing to memory",
                 "track": track,
             }
+            self._record(
+                operation="memory.add",
+                payload=receipt_payload,
+                now=now,
+                state="refused",
+                client_event_id=client_event_id,
+                event_id=event_id,
+                canonical=True,
+                detail={
+                    "reason": "sensitive_content_refused",
+                    "pattern": (decision.detail or {}).get("pattern"),
+                },
+                result=result,
+            )
+            return result
         if decision.action == "outranked":
-            self._event(
+            event_id = self._event(
                 "add_outranked", decision.existing_id, None, actor, now,
                 {"track": track, "scope_key": scope_key, "slot": slot,
                  "digest": digest, "content": text, "reason": decision.reason,
                  "detail": dict(decision.detail or {})},
             )
-            return {
+            result = {
                 "admitted": False,
                 "action": "outranked",
                 "reason": "outranked_by_slot",
@@ -477,8 +787,21 @@ class Ledger:
                         "use `mem supersede <id>` if you really must override it",
                 "track": track,
             }
+            self._record(
+                operation="memory.add",
+                payload=receipt_payload,
+                now=now,
+                state="refused",
+                client_event_id=client_event_id,
+                event_id=event_id,
+                canonical=True,
+                unit_id=decision.existing_id,
+                detail={"reason": "outranked_by_slot", "existing_id": decision.existing_id},
+                result=result,
+            )
+            return result
         if decision.action == "escalate":
-            conflict_id = "conflict-%d" % self._event(
+            event_id = self._event(
                 "conflict_escalated", None, None, actor, now,
                 {"track": track, "scope_key": scope_key, "slot": slot, "digest": digest,
                  "content": text, "reason": decision.reason,
@@ -488,7 +811,8 @@ class Ledger:
                  # 否则 key/project 轨会因为缺 project 被 validate_scope 拒掉。
                  "project": project, "branch": branch, "day": day},
             )
-            return {
+            conflict_id = "conflict-%d" % event_id
+            result = {
                 "admitted": False,
                 "action": "escalate",
                 "reason": "conflict_undecidable",
@@ -499,6 +823,19 @@ class Ledger:
                         "adjudicate with `mem conflicts` / `mem resolve`",
                 "track": track,
             }
+            self._record(
+                operation="memory.add",
+                payload=receipt_payload,
+                now=now,
+                state="refused",
+                client_event_id=client_event_id,
+                event_id=event_id,
+                canonical=True,
+                unit_id=decision.existing_id,
+                detail={"reason": "conflict_undecidable", "conflict_id": conflict_id},
+                result=result,
+            )
+            return result
         if decision.action == "supersede":
             payload = {
                 **(payload or {}),
@@ -520,7 +857,7 @@ class Ledger:
             deprecated = self._deprecate_slot(scope_key, slot, unit_id, actor, now)
         revision_id = self._insert_revision(unit_id, 1, text, digest, claim_status, now)
         self._index_unit(unit_id, text)
-        self._event(
+        event_id = self._event(
             "add",
             unit_id,
             revision_id,
@@ -541,7 +878,7 @@ class Ledger:
                 **(payload or {}),
             },
         )
-        return {
+        result = {
             "id": unit_id,
             "created": True,
             "deduped": False,
@@ -556,6 +893,27 @@ class Ledger:
             "digest": digest,
             "deprecated": deprecated,
         }
+        self._record(
+            operation="memory.add",
+            payload=receipt_payload,
+            now=now,
+            client_event_id=client_event_id,
+            event_id=event_id,
+            unit_id=unit_id,
+            revision_id=revision_id,
+            lexical=True,
+            detail={"outcome": "created", "digest": digest, "deprecated": deprecated},
+            result=result,
+            jobs=[
+                {
+                    "operation": "project.index",
+                    "key": f"project.index:{unit_id}:{revision_id}",
+                    "target": unit_id,
+                    "detail": {"mode": "indexed"},
+                }
+            ],
+        )
+        return result
 
     def replace(
         self,
@@ -565,37 +923,85 @@ class Ledger:
         claim_status: str | None = None,
         actor: str = "cli",
         payload: dict[str, Any] | None = None,
+        base_revision: str | int | None = None,
+        client_event_id: str | None = None,
     ) -> dict[str, Any]:
         """Append a new revision to an active unit.
 
         Replacing archived or deprecated content is refused: those states exist so
         a retired fact cannot be edited back into the default recall set through a
         side door.
+
+        ``base_revision`` is the optimistic-concurrency guard: when supplied, a
+        mismatch is a :class:`RevisionConflictError` (HTTP 409 at the transport
+        boundary) that names the current revision and keeps the losing proposal
+        in the event ledger.  ``client_event_id`` adds replay semantics on top.
         """
+        client_event_id = receipts.normalize_client_event_id(client_event_id)
+        receipt_payload = self._receipt_payload(
+            unit_id=unit_id,
+            content=content,
+            claim_status=claim_status,
+            actor=actor,
+            base_revision=None if base_revision is None else str(base_revision),
+            payload=payload,
+        )
         # Take the write lock before reading the revision: otherwise two
         # connections read revision N and both try N+1 (one gets a raw
         # IntegrityError from the unique revision index).
         self._begin_write()
+        replayed = self._replay("memory.revise", client_event_id, receipt_payload)
+        if replayed is not None:
+            return replayed
         row = self._require_unit(unit_id)
+        if row.retracted_at:
+            raise RetractedRecordError(
+                "the record was retracted; revisions are blocked (history remains readable)",
+                id=unit_id,
+            )
         if row.state != "active":
             raise LedgerRefusedError("unit_not_active", id=unit_id, state=row.state)
         text = canonical_content(content)
         digest = content_digest(text)
+        now = utc_now()
+        if not self._base_revision_matches(row, base_revision):
+            self._revision_conflict(
+                unit_id=unit_id,
+                row=row,
+                base_revision=base_revision,
+                text=text,
+                digest=digest,
+                actor=actor,
+                now=now,
+                receipt_payload=receipt_payload,
+                client_event_id=client_event_id,
+            )
         if digest == row.digest:
-            return {
+            result = {
                 "id": unit_id,
                 "created": False,
                 "changed": False,
                 "revision": row.revision,
                 "digest": digest,
             }
-        now = utc_now()
+            self._record(
+                operation="memory.revise",
+                payload=receipt_payload,
+                now=now,
+                client_event_id=client_event_id,
+                unit_id=unit_id,
+                revision_id=row.revision_id,
+                lexical=True,
+                detail={"outcome": "unchanged", "digest": digest},
+                result=result,
+            )
+            return result
         revision_id = self._insert_revision(
             unit_id, row.revision + 1, text, digest, claim_status, now
         )
         self.conn.execute("UPDATE units SET updated_at=? WHERE id=?", (now, unit_id))
         self._index_unit(unit_id, text)
-        self._event(
+        event_id = self._event(
             "replace",
             unit_id,
             revision_id,
@@ -604,13 +1010,38 @@ class Ledger:
             {"from_revision": row.revision, "to_revision": row.revision + 1, "digest": digest,
              **(payload or {})},
         )
-        return {
+        result = {
             "id": unit_id,
             "created": False,
             "changed": True,
             "revision": row.revision + 1,
             "digest": digest,
         }
+        self._record(
+            operation="memory.revise",
+            payload=receipt_payload,
+            now=now,
+            client_event_id=client_event_id,
+            event_id=event_id,
+            unit_id=unit_id,
+            revision_id=revision_id,
+            lexical=True,
+            detail={
+                "outcome": "revised",
+                "from_revision": row.revision,
+                "to_revision": row.revision + 1,
+            },
+            result=result,
+            jobs=[
+                {
+                    "operation": "project.index",
+                    "key": f"project.index:{unit_id}:{revision_id}",
+                    "target": unit_id,
+                    "detail": {"mode": "indexed"},
+                }
+            ],
+        )
+        return result
 
     def supersede(
         self,
@@ -621,21 +1052,57 @@ class Ledger:
         claim_status: str | None = None,
         actor: str = "cli",
         payload: dict[str, Any] | None = None,
+        base_revision: str | int | None = None,
+        client_event_id: str | None = None,
     ) -> dict[str, Any]:
         """Write a replacement unit and mark the old one ``deprecated``.
 
         The old unit keeps its revisions and gains ``superseded_by``; history is
         never rewritten, and ``expand`` still reads the retired content.
+
+        ``base_revision`` guards the old unit's head exactly as ``replace`` does;
+        ``client_event_id`` makes the whole hand-off replayable.
         """
+        client_event_id = receipts.normalize_client_event_id(client_event_id)
+        receipt_payload = self._receipt_payload(
+            unit_id=unit_id,
+            content=content,
+            slot=slot,
+            claim_status=claim_status,
+            actor=actor,
+            base_revision=None if base_revision is None else str(base_revision),
+            payload=payload,
+        )
         # Same read-then-write rule as replace: without the lock, two
         # supersedes leave two active successors for one slot.
         self._begin_write()
+        replayed = self._replay("memory.supersede", client_event_id, receipt_payload)
+        if replayed is not None:
+            return replayed
         old = self._require_unit(unit_id)
+        if old.retracted_at:
+            raise RetractedRecordError(
+                "the record was retracted; supersede is blocked (history remains readable)",
+                id=unit_id,
+            )
         if old.state != "active":
             raise LedgerRefusedError("unit_not_active", id=unit_id, state=old.state)
         text = canonical_content(content)
         digest = content_digest(text)
         now = utc_now()
+        if not self._base_revision_matches(old, base_revision):
+            self._revision_conflict(
+                operation="memory.supersede",
+                unit_id=unit_id,
+                row=old,
+                base_revision=base_revision,
+                text=text,
+                digest=digest,
+                actor=actor,
+                now=now,
+                receipt_payload=receipt_payload,
+                client_event_id=client_event_id,
+            )
         new_id = _new_id("unit")
         inherited_slot = _clean(slot) if slot is not None else old.slot
         self.conn.execute(
@@ -651,7 +1118,7 @@ class Ledger:
             "UPDATE units SET state='deprecated', superseded_by=?, updated_at=? WHERE id=?",
             (new_id, now, unit_id),
         )
-        self._event(
+        event_id = self._event(
             "supersede",
             new_id,
             revision_id,
@@ -664,7 +1131,7 @@ class Ledger:
                 **(payload or {}),
             },
         )
-        return {
+        result = {
             "id": new_id,
             "superseded": unit_id,
             "created": True,
@@ -672,6 +1139,27 @@ class Ledger:
             "digest": digest,
             "slot": inherited_slot,
         }
+        self._record(
+            operation="memory.supersede",
+            payload=receipt_payload,
+            now=now,
+            client_event_id=client_event_id,
+            event_id=event_id,
+            unit_id=new_id,
+            revision_id=revision_id,
+            lexical=True,
+            detail={"superseded_unit": unit_id, "slot": inherited_slot, "digest": digest},
+            result=result,
+            jobs=[
+                {
+                    "operation": "project.index",
+                    "key": f"project.index:{new_id}:{revision_id}",
+                    "target": new_id,
+                    "detail": {"mode": "indexed", "superseded_unit": unit_id},
+                }
+            ],
+        )
+        return result
 
     def archive(
         self,
@@ -679,19 +1167,158 @@ class Ledger:
         *,
         actor: str = "cli",
         reason: str | None = None,
+        client_event_id: str | None = None,
     ) -> dict[str, Any]:
         """Move a unit to ``archived``: hidden from default recall, readable by id."""
+        client_event_id = receipts.normalize_client_event_id(client_event_id)
+        receipt_payload = self._receipt_payload(
+            unit_id=unit_id, actor=actor, reason=reason
+        )
+        self._begin_write()
+        replayed = self._replay("memory.archive", client_event_id, receipt_payload)
+        if replayed is not None:
+            return replayed
         row = self._require_unit(unit_id)
+        if row.retracted_at:
+            raise RetractedRecordError(
+                "the record was retracted; archive/restore are blocked (history remains readable)",
+                id=unit_id,
+            )
         if row.state == "archived":
-            return {"id": unit_id, "state": "archived", "changed": False}
+            result = {"id": unit_id, "state": "archived", "changed": False}
+            self._record(
+                operation="memory.archive",
+                payload=receipt_payload,
+                now=utc_now(),
+                client_event_id=client_event_id,
+                unit_id=unit_id,
+                revision_id=row.revision_id,
+                lexical=True,
+                detail={"outcome": "unchanged"},
+                result=result,
+            )
+            return result
         now = utc_now()
         self.conn.execute(
             "UPDATE units SET state='archived', updated_at=? WHERE id=?", (now, unit_id)
         )
-        self._event(
+        event_id = self._event(
             "archive", unit_id, None, actor, now, {"from_state": row.state, "reason": reason}
         )
-        return {"id": unit_id, "state": "archived", "changed": True, "from_state": row.state}
+        result = {"id": unit_id, "state": "archived", "changed": True, "from_state": row.state}
+        self._record(
+            operation="memory.archive",
+            payload=receipt_payload,
+            now=now,
+            client_event_id=client_event_id,
+            event_id=event_id,
+            unit_id=unit_id,
+            revision_id=row.revision_id,
+            lexical=True,
+            detail={"from_state": row.state, "index": "retained_for_restore"},
+            result=result,
+        )
+        return result
+
+    def retract(
+        self,
+        unit_id: str,
+        *,
+        reason: str,
+        actor: str = "cli",
+        client_event_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Withdraw a fact from canonical reads without deleting its history.
+
+        The unit is marked ``retracted_at``, removed from both lexical indexes and
+        recorded in ``tombstones`` (which carries no original text).  ``expand
+        --history`` still reads the revisions; ordinary ``get``/``search``/``list``
+        do not.  Repeating the retraction is idempotent by unit id; a client that
+        supplies ``client_event_id`` gets the usual replay semantics.
+        """
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("retract_reason_required")
+        client_event_id = receipts.normalize_client_event_id(client_event_id)
+        receipt_payload = self._receipt_payload(unit_id=unit_id, reason=reason, actor=actor)
+        self._begin_write()
+        replayed = self._replay("memory.retract", client_event_id, receipt_payload)
+        if replayed is not None:
+            return replayed
+        row = self._require_unit(unit_id)
+        now = utc_now()
+        if row.retracted_at:
+            result = {
+                "id": unit_id,
+                "state": "retracted",
+                "changed": False,
+                "retracted_at": row.retracted_at,
+            }
+            self._record(
+                operation="memory.retract",
+                payload=receipt_payload,
+                now=now,
+                client_event_id=client_event_id,
+                unit_id=unit_id,
+                revision_id=row.revision_id,
+                lexical=True,
+                detail={"outcome": "unchanged", "retracted_at": row.retracted_at},
+                result=result,
+            )
+            return result
+
+        receipt_id = receipts.new_receipt_id()
+        self.conn.execute(
+            "UPDATE units SET state='archived', retracted_at=?, updated_at=? WHERE id=?",
+            (now, now, unit_id),
+        )
+        removed = self._unindex_unit(unit_id)
+        event_id = self._event(
+            "retract",
+            unit_id,
+            None,
+            actor,
+            now,
+            {
+                "reason": reason,
+                "from_state": row.state,
+                "tombstone": True,
+                "index_removed": removed,
+                # No content: a retraction marker must not become a copy of the
+                # very text it hides.
+            },
+        )
+        self._write_tombstone(unit_id, "retract", reason, now, receipt_id)
+        result = {
+            "id": unit_id,
+            "state": "retracted",
+            "changed": True,
+            "from_state": row.state,
+            "retracted_at": now,
+            "index_removed": removed,
+            "history_readable": True,
+        }
+        self._record(
+            operation="memory.retract",
+            payload=receipt_payload,
+            now=now,
+            client_event_id=client_event_id,
+            event_id=event_id,
+            unit_id=unit_id,
+            revision_id=row.revision_id,
+            lexical=True,
+            detail={"reason": reason, "from_state": row.state, "index_removed": removed},
+            result=result,
+            jobs=[
+                {
+                    "operation": "project.unindex",
+                    "key": f"project.unindex:{unit_id}:{event_id}",
+                    "target": unit_id,
+                    "detail": {"mode": "unindexed", **removed},
+                }
+            ],
+            receipt_id=receipt_id,
+        )
+        return result
 
     def restore(self, unit_id: str, *, actor: str = "cli",
                 reason: str | None = None) -> dict[str, Any]:
@@ -700,15 +1327,34 @@ class Ledger:
         Revisions are untouched; the event records the previous state and why.
         """
         row = self._require_unit(unit_id)
+        if row.retracted_at:
+            raise RetractedRecordError(
+                "the record was retracted; restore is one-way blocked (history remains readable)",
+                id=unit_id,
+            )
         if row.state != "archived":
             raise LedgerRefusedError("unit_not_archived", id=unit_id, state=row.state)
         now = utc_now()
+        # Restoring an archived slot is an activation, not a row flip: if another
+        # unit took the slot while this one was archived, the restored unit wins
+        # and the occupant is deprecated (one active per slot, always).
+        deprecated: list[str] = []
+        if row.slot is not None:
+            deprecated = self._deprecate_slot(
+                row.scope_key, row.slot, unit_id, actor, now
+            )
         self.conn.execute(
             "UPDATE units SET state='active', updated_at=? WHERE id=?", (now, unit_id)
         )
         self._event("restore", unit_id, None, actor, now,
-                    {"from_state": row.state, "reason": reason})
-        return {"id": unit_id, "state": "active", "changed": True, "from_state": row.state}
+                    {"from_state": row.state, "reason": reason, "deprecated": deprecated})
+        return {
+            "id": unit_id,
+            "state": "active",
+            "changed": True,
+            "from_state": row.state,
+            "deprecated": deprecated,
+        }
 
     # ------------------------------------------------------------- lifecycle
     #
@@ -959,7 +1605,14 @@ class Ledger:
         )
         return {"merged": uid, "restored": restored, "archived": True, "changed": True}
 
-    def erase(self, unit_id: str, *, reason: str, actor: str = "cli") -> dict[str, Any]:
+    def erase(
+        self,
+        unit_id: str,
+        *,
+        reason: str,
+        actor: str = "cli",
+        client_event_id: str | None = None,
+    ) -> dict[str, Any]:
         """Physically remove one unit and its derived rows, returning a receipt.
 
         Irreversible by design (the design doc calls it the only non-reversible
@@ -967,7 +1620,12 @@ class Ledger:
         """
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("erase_reason_required")
+        client_event_id = receipts.normalize_client_event_id(client_event_id)
+        receipt_payload = self._receipt_payload(unit_id=unit_id, reason=reason, actor=actor)
         self._begin_write()
+        replayed = self._replay("memory.erase", client_event_id, receipt_payload)
+        if replayed is not None:
+            return replayed
         row = self._require_unit(unit_id)
         uid = row.id  # the lookup strips whitespace; every later query uses the row's id
         if self.conn.execute(
@@ -1036,8 +1694,9 @@ class Ledger:
         if any(int(value) for value in remaining.values()):
             # A residual projection means the receipt would be false; roll back.
             raise LedgerRefusedError("erase_incomplete", id=uid, remaining=remaining)
+        receipt_id = _new_id("erase")
         receipt = {
-            "receipt_id": _new_id("erase"),
+            "receipt_id": receipt_id,
             "id": uid,
             "track": row.track,
             "reason": reason,
@@ -1052,8 +1711,140 @@ class Ledger:
                 "exported markdown corpora outside this database are not touched",
             ],
         }
-        self._event("erase", uid, None, actor, now, receipt)
+        self._write_tombstone(uid, "erase", reason, now, receipt_id)
+        event_id = self._event("erase", uid, None, actor, now, receipt)
+        self._record(
+            operation="memory.erase",
+            payload=receipt_payload,
+            now=now,
+            client_event_id=client_event_id,
+            event_id=event_id,
+            unit_id=uid,
+            canonical=True,
+            lexical=True,
+            detail={
+                "reason": reason,
+                "removed": before,
+                "redacted_events": redacted,
+                "residual_copies": receipt["residual_copies"],
+            },
+            result=receipt,
+            jobs=[
+                {
+                    "operation": "project.unindex",
+                    "key": f"project.unindex:{uid}:{event_id}",
+                    "target": uid,
+                    "detail": {"mode": "erased", "remaining": remaining},
+                }
+            ],
+            receipt_id=receipt_id,
+        )
         return receipt
+
+    def tombstones(self) -> list[dict[str, Any]]:
+        """Return the durable erasure markers (no original text)."""
+        rows = self.conn.execute(
+            "SELECT unit_id, operation, reason, created_at, receipt_id "
+            "FROM tombstones ORDER BY created_at, unit_id"
+        ).fetchall()
+        return [
+            {
+                "unit_id": str(row["unit_id"]),
+                "operation": str(row["operation"]),
+                "reason": row["reason"],
+                "created_at": str(row["created_at"]),
+                "receipt_id": row["receipt_id"],
+            }
+            for row in rows
+        ]
+
+    def replay_tombstones(
+        self,
+        items: Sequence[dict[str, Any]],
+        *,
+        actor: str = "operator",
+        client_event_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Re-apply an exported erasure list after a backup restore.
+
+        A restore brings back rows that were erased after the backup was taken.
+        Replaying the tombstones deletes those rows and their derived indexes
+        again; absent ids are counted instead of treated as errors, so the same
+        list can be replayed repeatedly.  The tombstone rows themselves are
+        kept, so a second restore cannot resurrect the units by re-indexing.
+        """
+        if not items:
+            raise ValueError("tombstones_required")
+        client_event_id = receipts.normalize_client_event_id(client_event_id)
+        payload = self._receipt_payload(
+            actor=actor,
+            tombstones=[
+                {
+                    "unit_id": str(item.get("unit_id") or ""),
+                    "operation": str(item.get("operation") or "erase"),
+                }
+                for item in items
+            ],
+        )
+        self._begin_write()
+        replayed = self._replay("memory.erasure.replay", client_event_id, payload)
+        if replayed is not None:
+            return replayed
+        now = utc_now()
+        counts = {
+            "already_absent": 0,
+            "units_removed": 0,
+            "fts_rows_removed": 0,
+            "bigram_rows_removed": 0,
+            "redacted_events": 0,
+            "tombstones_added": 0,
+        }
+        seen: set[str] = set()
+        for item in items:
+            uid = str(item.get("unit_id") or "").strip()
+            if not uid:
+                raise ValueError("tombstone_unit_id_required")
+            if uid in seen:
+                continue
+            seen.add(uid)
+            operation = str(item.get("operation") or "erase")
+            reason = item.get("reason")
+            receipt_id = item.get("receipt_id")
+            if self.conn.execute(
+                "SELECT 1 FROM tombstones WHERE unit_id=?", (uid,)
+            ).fetchone() is None:
+                self._write_tombstone(uid, operation, reason, now, receipt_id)
+                counts["tombstones_added"] += 1
+            removed = self._unindex_unit(uid)
+            counts["fts_rows_removed"] += int(removed["fts_rows"])
+            counts["bigram_rows_removed"] += int(removed["bigram_rows"])
+            row = self.get_unit(uid)
+            if row is None:
+                counts["already_absent"] += 1
+                continue
+            digests = {
+                str(item["digest"])
+                for item in self.conn.execute(
+                    "SELECT digest FROM revisions WHERE unit_id=?", (uid,)
+                )
+            }
+            counts["redacted_events"] += self._redact_events_for(uid, digests)
+            self.conn.execute("DELETE FROM units WHERE id=?", (uid,))
+            counts["units_removed"] += 1
+        event_id = self._event("erasure_replay", None, None, actor, now, counts)
+        result = {"replayed": len(seen), **counts}
+        self._record(
+            operation="memory.erasure.replay",
+            payload=payload,
+            now=now,
+            client_event_id=client_event_id,
+            event_id=event_id,
+            canonical=True,
+            lexical=True,
+            detail=counts,
+            result=result,
+        )
+        return result
 
     def _redact_events_for(self, unit_id: str, digests: set[str]) -> int:
         """Blank the text-bearing fields of every event that quotes one unit.
@@ -1116,14 +1907,16 @@ class Ledger:
         ``state='all'`` is the only wildcard; a missing ledger is not a wildcard,
         and callers get :class:`LedgerUnavailableError` before reaching this method.
         """
-        if state not in (*STATES, "all"):
+        if state not in (*STATES, "retracted", "all"):
             raise ValueError("unknown_state")
         if track is not None and track not in TRACKS:
             raise ValueError("unknown_track")
         sql = _LATEST_REVISION_SQL + "WHERE 1=1"
         params: list[Any] = []
-        if state != "all":
-            sql += " AND u.state=?"
+        if state == "retracted":
+            sql += " AND u.retracted_at IS NOT NULL"
+        elif state != "all":
+            sql += " AND u.state=? AND u.retracted_at IS NULL"
             params.append(state)
         if track is not None:
             sql += " AND u.track=?"
@@ -1157,9 +1950,21 @@ class Ledger:
         rows = self.conn.execute(sql, tuple(params)).fetchall()
         return [LedgerRow.from_row(row) for row in rows]
 
-    def expand(self, unit_id: str) -> dict[str, Any]:
-        """Return one unit with its full history: revisions, lifecycle and events."""
+    def expand(self, unit_id: str, *, allow_retracted: bool = False) -> dict[str, Any]:
+        """Return one unit with its full history: revisions, lifecycle and events.
+
+        A retracted unit is only readable through this history face.  The default
+        refusal is the canonical-read block; ``allow_retracted=True`` is what
+        ``mem expand --history`` passes.
+        """
         row = self._require_unit(unit_id)
+        if row.retracted_at and not allow_retracted:
+            raise RetractedRecordError(
+                "the record was retracted; canonical reads are blocked "
+                "(use the history face to inspect it)",
+                id=unit_id,
+                retracted_at=row.retracted_at,
+            )
         revisions = self.conn.execute(
             "SELECT revision_id, revision, digest, claim_status, created_at, content "
             "FROM revisions WHERE unit_id=? ORDER BY revision ASC",
@@ -1187,8 +1992,10 @@ class Ledger:
                     "day",
                     "origin",
                     "origin_key",
+                    "retracted_at",
                 )
             },
+            "lifecycle": "retracted" if row.retracted_at else row.state,
             "content": row.content,
             "current_revision": row.revision,
             "revisions": [
@@ -1235,7 +2042,8 @@ class Ledger:
         scoped = project is not None
         per_track_sql = {
             "by_track": "SELECT track, COUNT(*) AS count FROM units WHERE {where} GROUP BY track",
-            "by_state": "SELECT state, COUNT(*) AS count FROM units WHERE {where} GROUP BY state",
+            "by_state": "SELECT CASE WHEN retracted_at IS NOT NULL THEN 'retracted' ELSE state END "
+                        "AS state, COUNT(*) AS count FROM units WHERE {where} GROUP BY state",
             "active_by_track": "SELECT track, COUNT(*) AS count FROM units "
                                "WHERE state='active' AND {where} GROUP BY track",
             "latest_by_track": "SELECT track, MAX(updated_at) AS latest FROM units "
@@ -1310,6 +2118,11 @@ class Ledger:
             "fts_rows": self._count("SELECT COUNT(*) FROM units_fts"),
             "bigram_rows": self._count("SELECT COUNT(*) FROM cjk_bigrams"),
             "bytes": int(page_count) * int(page_size),
+            "retracted": self._count(
+                "SELECT COUNT(*) FROM units WHERE retracted_at IS NOT NULL"
+            ),
+            "receipts": receipts.receipt_counts(self.conn),
+            "outbox": receipts.outbox_counts(self.conn),
         }
 
     def find_by_origin_key(self, origin_key: str) -> LedgerRow | None:
@@ -1410,6 +2223,10 @@ class Ledger:
 
         sql = _LATEST_REVISION_SQL + "WHERE 1=1"
         params: list[Any] = []
+        # A retracted unit is not a normal hit even when the caller asks for
+        # archived rows: it is hidden because its fact was withdrawn, not because
+        # it was retired.
+        sql += " AND u.retracted_at IS NULL"
         if not include_archived:
             sql += " AND u.state != 'archived'"
         if track is not None:
@@ -1459,7 +2276,9 @@ class Ledger:
 
     def rebuild_index(self) -> dict[str, Any]:
         """Rebuild the derived search structures from ``revisions``."""
-        rows = self.conn.execute(_LATEST_REVISION_SQL).fetchall()
+        rows = self.conn.execute(
+            _LATEST_REVISION_SQL + "WHERE u.retracted_at IS NULL"
+        ).fetchall()
         self.conn.execute("DELETE FROM units_fts")
         self.conn.execute("DELETE FROM cjk_bigrams")
         for row in rows:
@@ -1508,10 +2327,13 @@ class Ledger:
         actor: str,
         now: str,
         payload: dict[str, Any] | None,
+        *,
+        client_event_id: str | None = None,
+        receipt_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Append a revision to an origin-keyed unit when its source text changed."""
         if digest == existing.digest:
-            return {
+            result = {
                 "id": existing.id,
                 "created": False,
                 "deduped": True,
@@ -1524,12 +2346,24 @@ class Ledger:
                 "state": existing.state,
                 "revision": existing.revision,
             }
+            self._record(
+                operation="memory.add",
+                payload=receipt_payload or {},
+                now=now,
+                client_event_id=client_event_id,
+                unit_id=existing.id,
+                revision_id=existing.revision_id,
+                lexical=True,
+                detail={"outcome": "origin_key_unchanged", "digest": digest},
+                result=result,
+            )
+            return result
         revision_id = self._insert_revision(
             existing.id, existing.revision + 1, text, digest, claim_status, now
         )
         self.conn.execute("UPDATE units SET updated_at=? WHERE id=?", (now, existing.id))
         self._index_unit(existing.id, text)
-        self._event(
+        event_id = self._event(
             "import_update",
             existing.id,
             revision_id,
@@ -1538,7 +2372,7 @@ class Ledger:
             {"from_revision": existing.revision, "to_revision": existing.revision + 1,
              "digest": digest, **(payload or {})},
         )
-        return {
+        result = {
             "id": existing.id,
             "created": False,
             "deduped": False,
@@ -1552,6 +2386,27 @@ class Ledger:
             "revision": existing.revision + 1,
             "digest": digest,
         }
+        self._record(
+            operation="memory.add",
+            payload=receipt_payload or {},
+            now=now,
+            client_event_id=client_event_id,
+            event_id=event_id,
+            unit_id=existing.id,
+            revision_id=revision_id,
+            lexical=True,
+            detail={"outcome": "origin_key_revised", "digest": digest},
+            result=result,
+            jobs=[
+                {
+                    "operation": "project.index",
+                    "key": f"project.index:{existing.id}:{revision_id}",
+                    "target": existing.id,
+                    "detail": {"mode": "indexed"},
+                }
+            ],
+        )
+        return result
 
     def _deprecate_slot(
         self, scope_key: str, slot: str, keep_id: str, actor: str, now: str
@@ -1833,6 +2688,35 @@ class Ledger:
                 "INSERT OR IGNORE INTO cjk_bigrams (term, unit_id) VALUES (?,?)",
                 [(term, unit_id) for term in sorted(terms)],
             )
+
+    def _unindex_unit(self, unit_id: str) -> dict[str, int]:
+        """Remove a unit from both lexical indexes; return the rows removed."""
+        fts_before = self._count(
+            "SELECT COUNT(*) FROM units_fts WHERE rowid=?", (fts_rowid(unit_id),)
+        )
+        bigrams_before = self._count(
+            "SELECT COUNT(*) FROM cjk_bigrams WHERE unit_id=?", (unit_id,)
+        )
+        self.conn.execute("DELETE FROM units_fts WHERE rowid=?", (fts_rowid(unit_id),))
+        self.conn.execute("DELETE FROM cjk_bigrams WHERE unit_id=?", (unit_id,))
+        return {"fts_rows": fts_before, "bigram_rows": bigrams_before}
+
+    def _write_tombstone(
+        self,
+        unit_id: str,
+        operation: str,
+        reason: str | None,
+        now: str,
+        receipt_id: str | None,
+    ) -> None:
+        """Insert or refresh the tombstone for one unit (no original text)."""
+        self.conn.execute(
+            "INSERT INTO tombstones (unit_id, operation, reason, created_at, receipt_id) "
+            "VALUES (?,?,?,?,?) ON CONFLICT(unit_id) DO UPDATE SET "
+            "operation=excluded.operation, reason=excluded.reason, "
+            "created_at=excluded.created_at, receipt_id=excluded.receipt_id",
+            (unit_id, operation, reason, now, receipt_id),
+        )
 
     def _fts_has_rows(self) -> bool:
         """Whether the trigram index holds anything (existence, not count)."""

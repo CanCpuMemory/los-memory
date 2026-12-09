@@ -310,3 +310,61 @@ def test_mem_commands_do_not_touch_a_profile_database(tmp_path: Path) -> None:
     assert db.exists()
     assert not (home / ".codex_memory").exists(), "profile isolation regressed"
     assert not (home / ".claude_memory").exists()
+
+
+def test_receipt_and_retract_are_first_class_cli_actions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A client can read its receipt and withdraw a fact without touching the store API."""
+    db = tmp_path / "s.sqlite3"
+    code = invoke([
+        "add", "--track", "memory", "--content", "withdraw me 7788",
+        "--event-id", "cli-evt-1",
+    ], db)
+    out = payload(capsys)
+    assert code == cli.EXIT_OK
+    unit_id = out["data"]["id"]
+    receipt_id = out["data"]["receipt_id"]
+    assert out["data"]["receipt"]["client_event_id"] == "cli-evt-1"
+
+    code = invoke(["receipt", "--id", receipt_id], db)
+    out = payload(capsys)
+    assert code == cli.EXIT_OK
+    assert out["data"]["receipt"]["stages"]["lexical_ready"] is True
+    assert out["data"]["jobs"][0]["state"] == "done"
+
+    code = invoke(["retract", "--id", unit_id, "--reason", "wrong fact"], db)
+    out = payload(capsys)
+    assert code == cli.EXIT_OK
+    assert out["data"]["state"] == "retracted"
+
+    code = invoke(["expand", "--id", unit_id], db)
+    out = payload(capsys)
+    assert code == cli.EXIT_REFUSED
+    assert out["error"]["code"] == "record_retracted"
+
+    code = invoke(["expand", "--id", unit_id, "--history"], db)
+    out = payload(capsys)
+    assert code == cli.EXIT_OK
+    assert out["data"]["lifecycle"] == "retracted"
+
+
+def test_busy_lock_returns_ledger_busy_and_exit_two(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock held past MEMORY_SERVICE_BUSY_MS is a typed retry, not success."""
+    db = tmp_path / "busy.sqlite3"
+    seed(db)
+    holder = schema.connect(str(db))
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        monkeypatch.setenv("MEMORY_SERVICE_BUSY_MS", "100")
+        code = invoke(["add", "--track", "memory", "--content", "blocked write"], db)
+        out = payload(capsys)
+        assert code == cli.EXIT_UNJUDGEABLE
+        assert out["ok"] is False
+        assert out["error"]["code"] == "ledger_busy"
+        assert "client_event_id" in out["details"]["hint"]
+    finally:
+        holder.rollback()
+        holder.close()

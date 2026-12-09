@@ -56,12 +56,15 @@ def test_initialize_and_tool_catalog(tmp_path: Path) -> None:
         names = {entry["name"] for entry in listed}
         assert names == {
             "memory_search", "memory_list", "memory_get", "memory_status",
-            "memory_add", "memory_replace", "memory_archive",
+            "memory_add", "memory_replace", "memory_archive", "memory_retract",
+            "memory_receipt",
         }
         by_name = {entry["name"]: entry for entry in listed}
         assert by_name["memory_search"]["annotations"]["readOnlyHint"] is True
         assert by_name["memory_add"]["annotations"]["readOnlyHint"] is False
         assert by_name["memory_archive"]["annotations"]["destructiveHint"] is True
+        assert by_name["memory_retract"]["annotations"]["destructiveHint"] is True
+        assert by_name["memory_receipt"]["annotations"]["readOnlyHint"] is True
     finally:
         conn.close()
 
@@ -220,4 +223,66 @@ def test_mcp_search_without_a_db_path_does_not_touch_the_operator_tap(tmp_path: 
         payload(call(conn, "memory_search", {"query": "10090"}))
         assert not (tmp_path / "query-tap.jsonl").exists()
     finally:
+        conn.close()
+
+
+def test_write_receipt_retract_and_history_through_mcp(tmp_path: Path) -> None:
+    """The new client surface: idempotent write, receipt stages, retract, history read."""
+    conn = open_conn(tmp_path / "ledger.sqlite3")
+    try:
+        added = payload(call(conn, "memory_add", {
+            "track": "memory",
+            "content": "withdraw me 7788",
+            "client_event_id": "mcp-evt-1",
+        }))
+        assert added["receipt"]["stages"] == {
+            "canonical_committed": True,
+            "lexical_ready": True,
+            "semantic_ready": False,
+            "graph_ready": False,
+        }
+        replayed = payload(call(conn, "memory_add", {
+            "track": "memory",
+            "content": "withdraw me 7788",
+            "client_event_id": "mcp-evt-1",
+        }))
+        assert replayed["id"] == added["id"]
+        assert replayed["replayed"] is True
+        assert replayed["receipt"]["server_seq"] == added["receipt"]["server_seq"]
+
+        receipt = payload(call(conn, "memory_receipt", {
+            "client_event_id": "mcp-evt-1",
+        }))
+        assert receipt["receipt"]["receipt_id"] == added["receipt_id"]
+        assert receipt["jobs"][0]["state"] == "done"
+
+        retracted = payload(call(conn, "memory_retract", {
+            "id": added["id"], "reason": "wrong fact",
+        }))
+        assert retracted["state"] == "retracted"
+        assert payload(call(conn, "memory_search", {"query": "7788"}))["results"] == []
+        refused = call(conn, "memory_get", {"id": added["id"]})
+        assert refused["result"]["isError"] is True
+        assert "RetractedRecordError" in refused["result"]["content"][0]["text"]
+        history = payload(call(conn, "memory_get", {"id": added["id"], "history": True}))
+        assert history["lifecycle"] == "retracted"
+        assert history["content"] == "withdraw me 7788"
+    finally:
+        conn.close()
+
+
+def test_busy_lock_is_a_tool_error_not_a_crash(tmp_path: Path, monkeypatch) -> None:
+    """A locked ledger returns isError, so the server stays alive for the retry."""
+    monkeypatch.setenv("MEMORY_SERVICE_BUSY_MS", "100")
+    db = tmp_path / "busy-mcp.sqlite3"
+    conn = open_conn(db)
+    holder = schema.connect(str(db))
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        response = call(conn, "memory_add", {"track": "memory", "content": "busy"})
+        assert response["result"]["isError"] is True
+        assert "LedgerBusyError" in response["result"]["content"][0]["text"]
+    finally:
+        holder.rollback()
+        holder.close()
         conn.close()

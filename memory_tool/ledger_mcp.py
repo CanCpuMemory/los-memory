@@ -17,12 +17,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
 
 from .ledger import schema
-from .ledger.schema import LedgerRefusedError
+from .ledger import receipts as ledger_receipts
+from .ledger.schema import LedgerBusyError, LedgerRefusedError, LedgerUnavailableError
 from .ledger.store import MAX_RESULTS, Ledger
 
 INSTRUCTIONS = (
@@ -37,7 +39,13 @@ INSTRUCTIONS = (
     "memory_archive is reversible only through the CLI (mem restore), not through this server.\n"
     "SCOPE: memory/key/project facts are filtered by project; a missing project is not a wildcard. "
     "Use memory_list to see what is actually active before concluding a scope is empty.\n"
-    "Every result carries a unit id; memory_get expands it with full revisions and events."
+    "Every result carries a unit id; memory_get expands it with full revisions and events. "
+    "WRITE RECEIPTS: write tools accept client_event_id. Reusing it with the same payload returns "
+    "the same receipt; a different payload is refused (idempotency conflict). memory_receipt shows "
+    "the canonical_committed / lexical_ready / semantic_ready bits separately; semantic_ready is "
+    "false because this runtime has no semantic index.\n"
+    "RETRACTION: memory_retract blocks canonical reads and removes the unit from lexical search; "
+    "memory_get history=true is the only read that still returns it."
 )
 
 
@@ -65,6 +73,7 @@ PROJECT = {"type": "string", "minLength": 1, "maxLength": 64}
 BRANCH = {"type": "string", "minLength": 1, "maxLength": 200}
 SLOT = {"type": "string", "minLength": 1, "maxLength": 200}
 UNIT_ID = {"type": "string", "minLength": 6, "maxLength": 64}
+EVENT_ID = {"type": "string", "minLength": 1, "maxLength": 200}
 
 TOOLS = [
     tool(
@@ -87,8 +96,11 @@ TOOLS = [
         "List units by track/state/project. Defaults to active units, newest last.",
         {
             "track": TRACK,
-            "state": {"type": "string", "enum": ["active", "archived", "deprecated", "all"],
-                      "default": "active"},
+            "state": {
+                "type": "string",
+                "enum": ["active", "archived", "deprecated", "retracted", "all"],
+                "default": "active",
+            },
             "project": PROJECT,
             "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
         },
@@ -97,15 +109,16 @@ TOOLS = [
     ),
     tool(
         "memory_get",
-        "Expand one unit: current content, full revision history and lifecycle events.",
-        {"id": UNIT_ID},
+        "Expand one unit: current content, full revision history and lifecycle events. A retracted "
+        "unit is refused unless history=true (the history face).",
+        {"id": UNIT_ID, "history": {"type": "boolean", "default": False}},
         ["id"],
         read_only=True,
     ),
     tool(
         "memory_status",
-        "Counts by track/state and the bound database path. Read this before treating an empty "
-        "project-scoped list as a product gap.",
+        "Counts by track/state, write receipts, outbox jobs and the bound database path. Read this "
+        "before treating an empty project-scoped list as a product gap.",
         {},
         [],
         read_only=True,
@@ -122,6 +135,7 @@ TOOLS = [
             "slot": SLOT,
             "day": {"type": "string", "minLength": 10, "maxLength": 10},
             "claim_status": {"type": "string", "minLength": 1, "maxLength": 32},
+            "client_event_id": EVENT_ID,
         },
         ["track", "content"],
         read_only=False,
@@ -132,6 +146,8 @@ TOOLS = [
         {
             "id": UNIT_ID,
             "content": {"type": "string", "minLength": 1, "maxLength": 100_000},
+            "base_revision": {"type": "string", "minLength": 1, "maxLength": 64},
+            "client_event_id": EVENT_ID,
         },
         ["id", "content"],
         read_only=False,
@@ -141,11 +157,41 @@ TOOLS = [
         "memory_archive",
         "Move a unit to archived (hidden from default recall, still readable by id). Reversible "
         "only through the CLI (`mem restore`).",
-        {"id": UNIT_ID, "reason": {"type": "string", "minLength": 1, "maxLength": 500}},
+        {
+            "id": UNIT_ID,
+            "reason": {"type": "string", "minLength": 1, "maxLength": 500},
+            "client_event_id": EVENT_ID,
+        },
         ["id"],
         read_only=False,
         destructive=True,
         idempotent=True,
+    ),
+    tool(
+        "memory_retract",
+        "Withdraw a fact: block canonical reads, remove it from lexical search, keep its history "
+        "readable through memory_get history=true. Not reversible through this server.",
+        {
+            "id": UNIT_ID,
+            "reason": {"type": "string", "minLength": 1, "maxLength": 500},
+            "client_event_id": EVENT_ID,
+        },
+        ["id", "reason"],
+        read_only=False,
+        destructive=True,
+        idempotent=True,
+    ),
+    tool(
+        "memory_receipt",
+        "Read one write receipt by receipt id, client event id, or the newest one. Reports the "
+        "canonical_committed / lexical_ready / semantic_ready stage bits and outbox jobs.",
+        {
+            "receipt_id": {"type": "string", "minLength": 1, "maxLength": 64},
+            "client_event_id": EVENT_ID,
+            "last": {"type": "boolean"},
+        },
+        [],
+        read_only=True,
     ),
 ]
 
@@ -195,7 +241,8 @@ def _row(ledger_row) -> dict[str, Any]:
         "track": ledger_row.track,
         "project": ledger_row.project,
         "branch": ledger_row.branch,
-        "state": ledger_row.state,
+        "state": "retracted" if ledger_row.retracted_at else ledger_row.state,
+        "retracted": ledger_row.retracted_at is not None,
         "slot": ledger_row.slot,
         "revision": ledger_row.revision,
         "created_at": ledger_row.created_at,
@@ -207,11 +254,21 @@ def _row(ledger_row) -> dict[str, Any]:
 def _status(conn, db_path: str) -> dict[str, Any]:
     counts: dict[str, dict[str, int]] = {}
     for row in conn.execute(
-        "SELECT track, state, COUNT(*) AS count FROM units GROUP BY track, state ORDER BY track, state"
+        "SELECT track, CASE WHEN retracted_at IS NOT NULL THEN 'retracted' ELSE state END "
+        "AS state, COUNT(*) AS count FROM units GROUP BY track, state ORDER BY track, state"
     ):
         counts.setdefault(row["track"], {})[row["state"]] = int(row["count"])
-    return {"db": db_path, "counts": counts,
-            "total": sum(sum(bucket.values()) for bucket in counts.values())}
+    retracted = conn.execute(
+        "SELECT COUNT(*) FROM units WHERE retracted_at IS NOT NULL"
+    ).fetchone()[0]
+    return {
+        "db": db_path,
+        "counts": counts,
+        "total": sum(sum(bucket.values()) for bucket in counts.values()),
+        "retracted": int(retracted),
+        "receipts": ledger_receipts.receipt_counts(conn),
+        "outbox": ledger_receipts.outbox_counts(conn),
+    }
 
 
 def _call_tool(ledger: Ledger, name: str, arguments: dict[str, Any], db_path: str) -> Any:
@@ -253,7 +310,9 @@ def _call_tool(ledger: Ledger, name: str, arguments: dict[str, Any], db_path: st
         )
         return {"units": [_row(row) for row in rows], "count": len(rows)}
     if name == "memory_get":
-        return ledger.expand(arguments["id"])
+        return ledger.expand(
+            arguments["id"], allow_retracted=bool(arguments.get("history", False))
+        )
     if name == "memory_status":
         return _status(ledger.conn, db_path)
     if name == "memory_add":
@@ -268,15 +327,54 @@ def _call_tool(ledger: Ledger, name: str, arguments: dict[str, Any], db_path: st
                 claim_status=arguments.get("claim_status"),
                 origin="mcp",
                 actor="mcp",
+                client_event_id=arguments.get("client_event_id"),
             )
     if name == "memory_replace":
         with ledger.transaction():
-            return ledger.replace(arguments["id"], arguments["content"], actor="mcp")
+            return ledger.replace(
+                arguments["id"],
+                arguments["content"],
+                actor="mcp",
+                base_revision=arguments.get("base_revision"),
+                client_event_id=arguments.get("client_event_id"),
+            )
     if name == "memory_archive":
         with ledger.transaction():
             return ledger.archive(
-                arguments["id"], actor="mcp", reason=arguments.get("reason")
+                arguments["id"],
+                actor="mcp",
+                reason=arguments.get("reason"),
+                client_event_id=arguments.get("client_event_id"),
             )
+    if name == "memory_retract":
+        with ledger.transaction():
+            return ledger.retract(
+                arguments["id"],
+                reason=arguments["reason"],
+                actor="mcp",
+                client_event_id=arguments.get("client_event_id"),
+            )
+    if name == "memory_receipt":
+        receipt = None
+        if arguments.get("last"):
+            rows = ledger_receipts.latest_receipts(ledger.conn, 1)
+            receipt = rows[0] if rows else None
+        elif arguments.get("receipt_id"):
+            receipt = ledger_receipts.get_receipt(ledger.conn, arguments["receipt_id"])
+        elif arguments.get("client_event_id"):
+            receipt = ledger_receipts.find_receipt(ledger.conn, arguments["client_event_id"])
+        else:
+            raise ToolInputError("memory_receipt needs receipt_id, client_event_id or last")
+        if receipt is None:
+            raise LedgerRefusedError(
+                "receipt_not_found",
+                receipt_id=arguments.get("receipt_id"),
+                client_event_id=arguments.get("client_event_id"),
+            )
+        return {
+            "receipt": receipt,
+            "jobs": ledger_receipts.jobs_for(ledger.conn, receipt["receipt_id"]),
+        }
     raise ToolInputError(f"unknown tool: {name}")
 
 
@@ -319,7 +417,24 @@ def dispatch(conn, request: Any, db_path: str = "") -> dict | None:
         ledger = Ledger(conn)
         try:
             payload = _call_tool(ledger, name, arguments, db_path)
-        except (LedgerRefusedError, ValueError) as exc:
+        except sqlite3.OperationalError as exc:
+            if schema.is_busy_error(exc):
+                busy = LedgerBusyError(
+                    "ledger_busy",
+                    hint="another writer holds the ledger; retry with the same client_event_id",
+                )
+                response["result"] = {
+                    "content": [{"type": "text", "text": f"{type(busy).__name__}: {busy}"}],
+                    "isError": True,
+                }
+            else:
+                unavailable = LedgerUnavailableError("ledger_unavailable", detail=str(exc))
+                response["result"] = {
+                    "content": [{"type": "text", "text": f"{type(unavailable).__name__}: {unavailable}"}],
+                    "isError": True,
+                }
+            return response
+        except (LedgerRefusedError, LedgerUnavailableError, ValueError) as exc:
             response["result"] = {
                 "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}],
                 "isError": True,

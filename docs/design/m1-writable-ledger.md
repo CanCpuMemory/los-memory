@@ -13,16 +13,17 @@
 
 **与 `p2-write-path-minimal-loop.md` 的字面冲突：已裁决（2026-11-13，Lead）**——二者的对象不同：该文 I1/§8 管的是 **Nowledge 主库替换线（B0–B7）**，M1 承接的是 **DSH 记忆语料 `~/.dsh/memories`**（原由 `dsh-memory-evolve` 写）。M1 满足 I2（独立库/独立 schema/不导入旧库），**不接管 Nowledge 主库的写入权，I1 仍然成立**。裁决已落成两处状态注：该文 §8 末尾 + `nowledge-replacement-batches.md` B3 一栏（标明"仅 DSH 语料侧的 B3 前置"）。
 
-## 1. schema（`SCHEMA_VERSION = 1`）
+## 1. schema（`SCHEMA_VERSION = 2`，2026-12-09 起）
 
 路径：`~/.local/share/los-memory/service.sqlite3`；`MEMORY_SERVICE_DB` 覆盖；`--db` 再覆盖。WAL + `foreign_keys=ON`。
 
 ```
 units(id PK, track, project, branch_scope, scope_key, state, slot, superseded_by,
-      created_at, updated_at, day, origin, origin_key)      -- 扩展列：day/origin/origin_key
+      created_at, updated_at, day, origin, origin_key, retracted_at)
 revisions(revision_id PK, unit_id, revision, content, digest, claim_status, created_at)
 events(id PK AUTOINCREMENT, kind, unit_id, revision_id, actor, at, payload_json)  -- 只追加
 units_fts(trigram) / cjk_bigrams(term, unit_id)              -- 派生，可重建
+write_receipts(...) / write_outbox(...) / tombstones(...)    -- B3：幂等回执/投影队列/墓碑
 ```
 
 - `track ∈ {memory,user,key,project,daily}`；`state ∈ {active,archived,deprecated}`。
@@ -32,20 +33,25 @@ units_fts(trigram) / cjk_bigrams(term, unit_id)              -- 派生，可重�
 - `revisions.content` 存**整条原文**（含 `[id:…]`/`[date]` 等头标记），可回读；`digest = sha256(canonical)`。
 - `events` **只追加**：本包不 UPDATE/DELETE 它（有测试对比写入前后的历史行）。
 - `origin ∈ {cli, import:evolve}`；`origin_key` 唯一索引 —— 导入幂等靠它，不靠文本相似度。
+- v1→v2 是**加法迁移**：只给 `units` 加 `retracted_at`，再建三张新表；不改写 unit/revision/event。
+  已在 136 MiB 真实库副本上验证（`schema_version 1→2`，`units=7406` 等计数不变）。
 
 ## 2. CLI 形态（`los-memory mem …` / `python3 -m memory_tool mem …`）
 
 | 子命令 | 关键参数 |
 | --- | --- |
 | `mem add` | `--track --project --branch --slot --day --content/--content-file - [--claim-status] [--dry-run]` |
-| `mem replace` | `--id --content/--content-file -` |
-| `mem supersede` | `--id --content/--content-file - [--slot]` |
-| `mem archive` | `--id [--reason]` |
+| `mem replace` | `--id --content/--content-file - [--base-revision] [--event-id]` |
+| `mem supersede` | `--id --content/--content-file - [--slot] [--base-revision] [--event-id]` |
+| `mem archive` | `--id [--reason] [--event-id]` |
+| `mem retract` | `--id --reason [--event-id]`（撤回：阻断普通读取、删词法索引、history 可读） |
 | `mem merge` | `<ids...> --content/--content-file - [--slot] [--evidence] [--claim-status]`（同 scope、≥2、全 active） |
 | `mem split` | `--id [--reason]`（从 merge 清单还原） |
-| `mem erase` | `--id --reason --yes`（不可逆；回执列出剩余与不可达副本） |
-| `mem list` | `--track --project --branch --day --state {active,archived,deprecated,all} --limit --offset` |
-| `mem expand` | `--id`（unit + 全部 revisions + events） |
+| `mem erase` | `--id --reason --yes [--event-id]`（不可逆；回执列出剩余与不可达副本） |
+| `mem receipt` | `--id | --event-id | --last`（三段位 + outbox jobs） |
+| `mem erasures` | `--export FILE` / `--replay FILE --yes`（恢复备份后重放墓碑） |
+| `mem list` | `--track --project --branch --day --state {active,archived,deprecated,retracted,all} --limit --offset` |
+| `mem expand` | `--id [--history]`（unit + 全部 revisions + events；`--history` 允许读已撤回） |
 | `mem search` | `<query> --track --project --limit --include-archived --rebuild-index` |
 | `mem import-evolve` | `--root ~/.dsh/memories --only <tracks> --project-map <json> --project-map-from-registry [<path>] --samples N [--dry-run]` |
 | `mem bundle` | `--cwd --branch --project --task --principal --max-tokens [--check FILE] [--no-alias-map]`（B4，§10） |
@@ -108,6 +114,13 @@ units_fts(trigram) / cjk_bigrams(term, unit_id)              -- 派生，可重�
 - **取代**（`supersede`）：新建单元 + 旧单元 `deprecated`，链上只有一个 active 头；历史原文仍可由 `expand` 读到。
 - **归档**（`archive`）：默认召回（`list`/`search`）排除，`expand` 仍可读。
 - **修订追加**（`replace`）：只对 active 单元；同内容替换=零写入。
+- **幂等键**（B3）：写命令可带 `--event-id`；同键同载荷返回同一 receipt（同 `server_seq`），
+  同键异载荷拒绝为 `idempotency_conflict`（exit 1，传输层 409），不覆盖。
+- **receipt**（B3）：每条写都有 `receipt_id`；`canonical_committed` / `lexical_ready` /
+  `semantic_ready` 分开，`semantic_ready` 目前恒 false 并带 `semantic_unavailable`。
+- **撤回**（B3 `retract`）：写 `tombstones`（不含原文）、置 `retracted_at`、删两套词法索引；
+  普通 `expand` 拒绝，`expand --history` 可读；`restore`/`replace`/`supersede` 拒绝；
+  `rebuild_index` 跳过。`erase` 也写 tombstone，供恢复后 `erasures --replay`。
 - **检索**：每词按能力选路 —— ≥3 字符走 `units_fts`(trigram)，2 字符 CJK 走 `cjk_bigrams`，其余 `scan`。索引**只收窄候选**，Python 子串判定保持权威 ⇒ 召回不会比全扫差（索引缺失时降级为 scan，而不是返回空）。`meta` 报 `paths/usable/mode/scan_terms/candidates`，让"没命中"与"索引没建"可分。评分 = 命中词数 + 出现密度（非学习型相关性）。
 - 索引索引的是**正文 + 人类可读头标记（`[summary:…]`/`[<project>]`）**，不含 `[id:…]`/日期，避免按元数据命中。
 
@@ -156,6 +169,11 @@ python3 -m memory_tool mem import-evolve --root ~/.dsh/memories --db <临时库>
 
 **已由后续阶段接上（2026-11-29 更正）**：注入面 P2（`dsh-memory-inject`，mode=inject）与写入口 P4 都已上线——DSH web profile 自 2026-11-18 起用本层作为唯一写者，本层不再是"没有调用方"。仍未做的是这一层之上的 B4（Working Memory/bundle/handoff）与 B5 的计划器集成（见 §9）。
 
+**2026-12-09 B3 第一增量**：幂等/409、receipt 三段位 + outbox、`base_revision` 冲突、
+`retract`/tombstone、erase 恢复重放与 N1–N11 运行时测试已落地，见
+[`b3-write-runtime-increment.md`](b3-write-runtime-increment.md)。仍未做：宿主工具透传幂等键、
+语义 outbox worker、服务层 principal/epoch cursor、跨设备传输。
+
 1. **project slug 覆盖 11/73**（§2.2）。要不要把"会话 cwd 台账"（如 `dsh_session_catalog` / session 记录里的 cwd 列表）也作为**声明的**候选来源喂进反解？那仍是查表，但会引入新的数据依赖，属 P2 决策。
 2. **`snapshot` 默认 caps 已按现网尺度校准（2026-11-13）**：`max_entries=500` / `max_chars=120000` / `summary_chars=160`，实测默认下 memory/user/key 三轨零截断（evolve 现网注入约 67k 字符，两边不互为短板；P2 侧传 `maxEntries=600`）。最终注入体积仍以 P2 diff 为准——这里给的是"不会平白丢条"的下限。
 3. **`daily`/`project_log` 只给计数不给条目**（按 Lead 给的 schema）。若 P2 想在注入里显示「今天已写 N 条」以外的内容，需要扩 schema（`schema` 字段就是为这种变更留的）。
@@ -171,6 +189,8 @@ by_track={'daily': 2810, 'key': 768, 'memory': 340, 'project': 2774, 'user': 4}
 by_state={'active': 6677, 'deprecated': 19}
 project_slug: assigned=11 unassigned=62 (registry available=True, mapped_projects=36)
 ```
+
+（此行是 2026-11-13 的样例，当时 schema 为 v1；2026-12-09 起为 v2，迁移只加列/加表。）
 
 `mem snapshot`（cwd=dsfolder，**默认 caps**；`--format text` 是同一 payload 的人类视图。此为本轮预算修复后的实测）：
 ```

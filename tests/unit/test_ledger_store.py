@@ -212,6 +212,30 @@ def test_archive_hides_from_list_but_stays_readable(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_restore_hands_off_an_occupied_slot(tmp_path: Path) -> None:
+    """Restoring an archived slot must not leave two active units for it."""
+    conn, ledger = open_ledger(tmp_path / "s.sqlite3")
+    try:
+        with ledger.transaction():
+            first = ledger.add("memory", "first slot fact", slot="s0")["id"]
+        with ledger.transaction():
+            ledger.archive(first)
+        with ledger.transaction():
+            second = ledger.add("memory", "second slot fact", slot="s0")["id"]
+        with ledger.transaction():
+            restored = ledger.restore(first)
+        assert restored["deprecated"] == [second]
+        assert ledger.get_unit(first).state == "active"
+        assert ledger.get_unit(second).state == "deprecated"
+        rows = conn.execute(
+            "SELECT slot, COUNT(*) FROM units WHERE state='active' AND slot IS NOT NULL "
+            "GROUP BY slot HAVING COUNT(*) > 1"
+        ).fetchall()
+        assert rows == []
+    finally:
+        conn.close()
+
+
 def test_unknown_id_is_a_refusal_not_an_empty_answer(tmp_path: Path) -> None:
     """A missing unit id is a real negative (refused), distinct from "no ledger"."""
     conn, ledger = open_ledger(tmp_path / "s.sqlite3")
