@@ -265,6 +265,20 @@ This document records the current, implemented state of `los-memory`.
   (0.048 / 0.053 / 0.190), so the blocker is retrieval shape, not parameter count. B2 stays red;
   B6 cannot start. `scripts/eval_hybrid_b2.py` is the three-state
   instrument; report: `docs/reports/2026-11-29-b2-step2-hybrid.md`.
+- **B2a rerank / query-expansion measured — still red (2026-12-09)**: on the same 21-case
+  paraphrase probes, the baseline is 0.1905 recall@5 / 0.0952 MRR / 0.3810 best@20. The best
+  variant is a zh+en candidate union (manual English translations) plus the Jina cross-encoder:
+  **0.3810 / 0.2099 / 0.4762**. That is a real gain (+0.1905 recall, +0.1147 MRR), and MRR clears
+  the +0.10 bar, but recall@5 is still 0.119 below the 0.50 target. A candidate union over
+  full/title/bigram/en/sentence channels covers 20/21 at top-300; the union of all methods'
+  top-5 lists covers only 10/21 (0.476), so tuning weights cannot reach 0.50. The remaining gap
+  is reranker precision and cross-lingual query rewriting, not a bigger embedding model. Literal
+  recall@5 stays 1.0 with CE fill (c10 rank 4) and the lexical prefix is byte-identical. On the
+  40 cases CE raises semantic MRR to 0.7167 but best@20 stays 0.75 and paraphrase falls to 0.2,
+  so the 40-case gate is still red. Jina is CC-BY-NC-4.0 and its 40-case top-300 latency is about
+  20 s/case. Report:
+  `docs/reports/2026-12-09-b2a-rerank-query-expansion.md`; spike:
+  `tools/spikes/b2a-rerank/`.
 - **Cleanup planner loop (B5, 2026-11-29)**: `mem cleanup plan` emits a read-only,
   content-addressed plan (`plan_id = sha256(recipe, inputs, actions)`); executable actions are
   reversible `archive` of exact duplicates (same track/scope/digest) and slot multi-active groups,
