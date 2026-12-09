@@ -213,6 +213,106 @@ def test_n4_stale_base_revision_conflicts_and_keeps_both_proposals(tmp_path: Pat
         conn_b.close()
 
 
+def test_n4_replay_of_a_refused_revision_conflict_keeps_the_refusal(tmp_path: Path) -> None:
+    """A refused receipt is replayable without turning into a success or a crash."""
+    path = tmp_path / "n4-replay.sqlite3"
+    conn, ledger = open_ledger(path)
+    try:
+        unit_id = add(ledger, "base N4 replay")["id"]
+        with ledger.transaction():
+            ledger.replace(unit_id, "winner N4 replay", base_revision=1)
+        before_conflict = counts(conn)
+
+        with pytest.raises(RevisionConflictError) as first, ledger.transaction():
+            ledger.replace(
+                unit_id, "loser N4 replay", base_revision=1,
+                client_event_id="n4-replay-key",
+            )
+        receipt = first.value.details["receipt"]
+        after_conflict = counts(conn)
+        assert after_conflict["events"] == before_conflict["events"] + 1
+        assert receipt["state"] == "refused"
+        assert receipt["detail"]["result"]["id"] == unit_id
+        assert receipt["detail"]["result"]["changed"] is False
+
+        with pytest.raises(RevisionConflictError) as replay, ledger.transaction():
+            ledger.replace(
+                unit_id, "loser N4 replay", base_revision=1,
+                client_event_id="n4-replay-key",
+            )
+        assert replay.value.details["replayed"] is True
+        assert replay.value.details["receipt"]["receipt_id"] == receipt["receipt_id"]
+        assert replay.value.details["current_revision"] == 2
+        assert counts(conn) == after_conflict
+    finally:
+        conn.close()
+
+
+def test_n4_cli_replays_a_refused_conflict_as_exit_1(tmp_path: Path) -> None:
+    """The CLI must report the same 409 on retry, not KeyError/exit 2."""
+    db = tmp_path / "n4-cli-replay.sqlite3"
+    added = cli(["add", "--track", "memory", "--content", "cli base", "--format", "json"], db)
+    assert added.returncode == 0, added.stderr
+    unit_id = json.loads(added.stdout)["data"]["id"]
+    winner = cli(
+        ["replace", "--id", unit_id, "--content", "cli winner", "--base-revision", "1",
+         "--format", "json"],
+        db,
+    )
+    assert winner.returncode == 0, winner.stderr
+    args = [
+        "replace", "--id", unit_id, "--content", "cli loser", "--base-revision", "1",
+        "--event-id", "n4-cli-replay-key", "--format", "json",
+    ]
+    first = cli(args, db)
+    second = cli(args, db)
+    for proc in (first, second):
+        assert proc.returncode == 1, proc.stderr
+        payload = json.loads(proc.stdout)
+        assert payload["ok"] is False
+        assert payload["error"]["code"] == "revision_conflict"
+        assert payload["details"]["receipt"]["state"] == "refused"
+    assert (json.loads(first.stdout)["details"]["receipt"]["receipt_id"]
+            == json.loads(second.stdout)["details"]["receipt"]["receipt_id"])
+
+
+def test_n4_mcp_replays_a_refused_conflict_as_iserror(tmp_path: Path) -> None:
+    """The MCP surface must not turn a replayed 409 into a success result."""
+    path = tmp_path / "n4-mcp-replay.sqlite3"
+    conn, ledger = open_ledger(path)
+    try:
+        unit_id = add(ledger, "mcp base N4")["id"]
+        with ledger.transaction():
+            ledger.replace(unit_id, "mcp winner N4", base_revision=1)
+
+        def call() -> dict:
+            response = ledger_mcp.dispatch(conn, {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_replace",
+                    "arguments": {
+                        "id": unit_id,
+                        "content": "mcp loser N4",
+                        "base_revision": "1",
+                        "client_event_id": "n4-mcp-replay-key",
+                    },
+                },
+            })
+            assert response is not None
+            return response["result"]
+
+        first = call()
+        replay = call()
+        assert first["isError"] is True
+        assert replay["isError"] is True
+        assert "RevisionConflictError" in replay["content"][0]["text"]
+        assert "replayed refusal" in replay["content"][0]["text"]
+    finally:
+        conn.close()
+
+
 # --------------------------------------------------------------------------- N5
 
 

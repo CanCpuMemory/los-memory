@@ -358,6 +358,20 @@ class Ledger:
                 stored_receipt=stored,
             )
         detail = stored.get("detail") or {}
+        # A refused revision conflict is an exception at the live call site.  A
+        # replay must return the same refusal (exit 1 / HTTP 409), not a success
+        # shape with only a receipt: the original base revision is still stale.
+        if stored.get("state") == "refused" and detail.get("reason") == "revision_conflict":
+            raise RevisionConflictError(
+                "the base revision is no longer current; nothing was merged or overwritten "
+                "(replayed refusal)",
+                current_revision=detail.get("current_revision"),
+                current_revision_id=detail.get("current_revision_id"),
+                base_revision=detail.get("base_revision"),
+                conflict_event_id=detail.get("conflict_event_id"),
+                receipt=stored,
+                replayed=True,
+            )
         original = detail.get("result") if isinstance(detail, dict) else None
         replayed = dict(original) if isinstance(original, dict) else {}
         replayed["replayed"] = True
@@ -489,6 +503,21 @@ class Ledger:
             revision_id=row.revision_id,
             detail={
                 "reason": "revision_conflict",
+                "base_revision": None if base_revision is None else str(base_revision),
+                "current_revision": row.revision,
+                "current_revision_id": row.revision_id,
+                "conflict_event_id": event_id,
+            },
+            # Keep a stable result in the receipt itself: a same-key/same-payload
+            # retry must be able to name the refused write (id/changed/reason),
+            # even though the retry still raises RevisionConflictError.
+            result={
+                "id": unit_id,
+                "created": False,
+                "changed": False,
+                "refused": True,
+                "reason": "revision_conflict",
+                "base_revision": None if base_revision is None else str(base_revision),
                 "current_revision": row.revision,
                 "current_revision_id": row.revision_id,
                 "conflict_event_id": event_id,
