@@ -83,6 +83,7 @@ Measured after those fixes on the same frozen snapshot and 256-token index:
 | --- | --- | --- | --- | --- | --- |
 | lexical-fill + full | 0.675 | 0.6667 | 0.75 | 1.0 | 0 |
 | lexical-fill + sentence | 0.675 | 0.6967 | 0.80 | 0.9 | 0 |
+| lexical-fill + Jina CE | 0.675 | 0.7167 | 0.75 | 1.0 | 0 |
 | RRF + full | 0.675 | 0.700 | 0.75 | 1.0 | 12 |
 | RRF + sentence | 0.700 | 0.705 | 0.80 | 0.9 | 12 |
 
@@ -91,8 +92,9 @@ violations are not a bug in the fusion; they are the reason a production
 literal fast path (or `lexical-fill`) is still required. RRF still exits 1 if
 literal recall drops below lexical. Category movement with RRF+full:
 Chinese short 0.8 -> 1.0, relational multihop 0.4 -> 0.5, semantic paraphrase
-0.0 -> 0.2. The 40-case gate remains red: semantic recall@5 and best@20 are
-below 0.70 / 0.85, and the paraphrase subclass is 0.2.
+0.0 -> 0.2. The 40-case Jina CE rerun confirms MRR 0.7167 but semantic recall@5
+stays 0.675 and best@20 stays 0.75, so the 40-case gate remains red
+(recall@5 and best@20 below 0.70 / 0.85; paraphrase subclass 0.2).
 
 ## What the spike established
 
