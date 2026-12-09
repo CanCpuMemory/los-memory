@@ -177,6 +177,21 @@ This document records the current, implemented state of `los-memory`.
   digest/slot drifted. Erase redacts only the text-bearing fields (keeping `conflict_id`, so a
   resolved conflict cannot be re-opened or replayed) and verifies zero residual rows or rolls
   back. 20 tests: `tests/unit/test_ledger_lifecycle.py`.
+- **B3 write runtime, first increment** (2026-12-09, branch `feat/b3-write-runtime`): schema v2
+  adds `write_receipts`, `write_outbox`, `tombstones` and `units.retracted_at` (additive
+  migration, verified on a 136 MiB copy of the live ledger: `schema_version 1→2`, all counts
+  unchanged). Writes accept `--event-id`; the same key with the same payload returns the same
+  receipt/`server_seq`, a different payload is refused as `idempotency_conflict` (exit 1, HTTP
+  409 at a transport boundary). Each write carries separate `canonical_committed` /
+  `lexical_ready` / `semantic_ready` / `graph_ready` bits; lexical projection is inline and
+  logged as a `done` outbox job, while semantic stays false with `semantic_unavailable`
+  because B2 is not green. `replace`/`supersede` accept `--base-revision`; a stale base writes a
+  `revision_conflict` event containing the losing proposal and a refused receipt. `mem retract`
+  hides a fact from canonical reads, removes both lexical indexes and keeps history readable via
+  `expand --history`; `mem erasures --export/--replay` re-applies tombstones after a restore.
+  N1–N11 run at the SQLite layer in `tests/unit/test_write_runtime_negative.py` (N5/N6/N7/N10 are
+  the local boundary cases; the full multi-principal assertions remain in the contract suite).
+  Design and evidence: `docs/design/b3-write-runtime-increment.md`.
 
 ## Cutover to the ledger (recorded 2026-11-29)
 

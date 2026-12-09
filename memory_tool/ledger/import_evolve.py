@@ -93,8 +93,15 @@ def import_evolve(
         "duplicates_kept": 0,
     }
 
-    for track_file in discovery.files:
-        _import_file(ledger, track_file, report, samples)
+    # Historical corpus entries are not client write attempts: keep receipts for
+    # real writes (add/replace/retract/erase) instead of minting one per import.
+    previous_receipts = ledger.record_receipts
+    ledger.record_receipts = False
+    try:
+        for track_file in discovery.files:
+            _import_file(ledger, track_file, report, samples)
+    finally:
+        ledger.record_receipts = previous_receipts
 
     project_dirs = {track_file.project for track_file in discovery.files if track_file.project}
     mapped = project_dirs & set(project_map or {})

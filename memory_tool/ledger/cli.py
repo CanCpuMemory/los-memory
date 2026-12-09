@@ -29,13 +29,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from . import schema
+from . import receipts, schema
 from .import_evolve import import_evolve
 from .registry import DEFAULT_REGISTRY, load_project_slugs, try_load_project_slugs
 from .schema import STATES, TRACKS, LedgerRefusedError, LedgerUnavailableError
 from .snapshot import DEFAULT_MAX_CHARS, DEFAULT_MAX_ENTRIES, SnapshotOptions, build_snapshot
 from .path_alias import DEFAULT_ALIAS_MAP
-from .store import Ledger
+from .store import Ledger, utc_now
 
 __all__ = ["EXIT_OK", "EXIT_REFUSED", "EXIT_UNJUDGEABLE", "register", "run"]
 
@@ -82,12 +82,18 @@ def _register_actions(actions: Any) -> None:
         help="auto=judge mechanically (default); escalate=always ask; "
              "reject=refuse any slot collision; append=bypass (historical imports)",
     )
+    _add_idempotency_argument(add)
     _add_content_arguments(add)
     _add_common_arguments(add)
 
     replace = actions.add_parser("replace", help="Append a revision to an active unit")
     replace.add_argument("--id", required=True, dest="unit_id")
     replace.add_argument("--claim-status")
+    replace.add_argument(
+        "--base-revision",
+        help="Optimistic guard: the revision (number or revision id) this edit was based on",
+    )
+    _add_idempotency_argument(replace)
     _add_content_arguments(replace)
     _add_common_arguments(replace)
 
@@ -97,6 +103,8 @@ def _register_actions(actions: Any) -> None:
     supersede.add_argument("--id", required=True, dest="unit_id")
     supersede.add_argument("--slot", help="Slot for the new unit (defaults to the old unit's slot)")
     supersede.add_argument("--claim-status")
+    supersede.add_argument("--base-revision")
+    _add_idempotency_argument(supersede)
     _add_content_arguments(supersede)
     _add_common_arguments(supersede)
 
@@ -105,7 +113,18 @@ def _register_actions(actions: Any) -> None:
     )
     archive.add_argument("--id", required=True, dest="unit_id")
     archive.add_argument("--reason")
+    _add_idempotency_argument(archive)
     _add_common_arguments(archive)
+
+    retract = actions.add_parser(
+        "retract",
+        help="Withdraw a fact: block canonical reads, unindex it, keep history readable",
+    )
+    retract.add_argument("--id", required=True, dest="unit_id")
+    retract.add_argument("--reason", required=True)
+    retract.add_argument("--actor", default="cli")
+    _add_idempotency_argument(retract)
+    _add_common_arguments(retract)
 
     merge = actions.add_parser(
         "merge",
@@ -136,20 +155,48 @@ def _register_actions(actions: Any) -> None:
         help="Explicit authorization: without it the command refuses before touching the ledger",
     )
     erase.add_argument("--actor", default="owner")
+    _add_idempotency_argument(erase)
     _add_common_arguments(erase)
+
+    receipt = actions.add_parser(
+        "receipt", help="Read one write receipt (idempotency key, server seq, stage bits)"
+    )
+    receipt_target = receipt.add_mutually_exclusive_group(required=True)
+    receipt_target.add_argument("--id", dest="receipt_id")
+    receipt_target.add_argument("--event-id", dest="client_event_id")
+    receipt_target.add_argument("--last", action="store_true")
+    _add_common_arguments(receipt)
+
+    erasures = actions.add_parser(
+        "erasures", help="Export or replay the tombstone list (restore recovery)"
+    )
+    erasure_target = erasures.add_mutually_exclusive_group(required=True)
+    erasure_target.add_argument("--export", metavar="FILE")
+    erasure_target.add_argument("--replay", metavar="FILE")
+    erasures.add_argument(
+        "--yes", action="store_true",
+        help="Explicit authorization for --replay (it deletes restored rows)",
+    )
+    erasures.add_argument("--actor", default="operator")
+    _add_idempotency_argument(erasures)
+    _add_common_arguments(erasures)
 
     listing = actions.add_parser("list", help="List units with their current revision")
     listing.add_argument("--track", choices=list(TRACKS))
     listing.add_argument("--project")
     listing.add_argument("--branch")
     listing.add_argument("--day")
-    listing.add_argument("--state", default="active", choices=[*STATES, "all"])
+    listing.add_argument("--state", default="active", choices=[*STATES, "retracted", "all"])
     listing.add_argument("--limit", type=int, default=50)
     listing.add_argument("--offset", type=int, default=0)
     _add_common_arguments(listing)
 
     expand = actions.add_parser("expand", help="Read one unit with its full history")
     expand.add_argument("--id", required=True, dest="unit_id")
+    expand.add_argument(
+        "--history", action="store_true",
+        help="Allow reading a retracted unit through the history face",
+    )
     _add_common_arguments(expand)
 
     search = actions.add_parser("search", help="Search unit text (trigram + CJK bigrams)")
@@ -340,6 +387,16 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--dry-run", action="store_true", help="Compute the result, write nothing")
 
 
+def _add_idempotency_argument(parser: argparse.ArgumentParser) -> None:
+    """Add the optional client event id used for replay/conflict detection."""
+    parser.add_argument(
+        "--event-id",
+        dest="client_event_id",
+        help="Client idempotency key: a replay returns the same receipt; a different "
+             "payload under the same key is refused (HTTP 409 at a transport boundary)",
+    )
+
+
 def run(args: argparse.Namespace) -> int:
     """Dispatch one ``mem`` subcommand and return its process exit code."""
     action = getattr(args, "mem_action", None)
@@ -352,12 +409,18 @@ def run(args: argparse.Namespace) -> int:
             return _cmd_supersede(args)
         if action == "archive":
             return _cmd_archive(args)
+        if action == "retract":
+            return _cmd_retract(args)
         if action == "merge":
             return _cmd_merge(args)
         if action == "split":
             return _cmd_split(args)
         if action == "erase":
             return _cmd_erase(args)
+        if action == "receipt":
+            return _cmd_receipt(args)
+        if action == "erasures":
+            return _cmd_erasures(args)
         if action == "list":
             return _cmd_list(args)
         if action == "expand":
@@ -415,6 +478,7 @@ def _cmd_add(args: argparse.Namespace) -> int:
             actor=getattr(args, "actor", "cli"),
             asserted_at=getattr(args, "asserted_at", None),
             on_conflict=getattr(args, "on_conflict", "auto"),
+            client_event_id=getattr(args, "client_event_id", None),
         )
     # 「写入自由，冲突才判」：被拦/被压过/待裁决都不是"成功"，但**审计事件已落账**
     # （所以这里在 savepoint 之外退出，exit 1 表示"这条没写成"，不是"命令坏了"）。
@@ -427,7 +491,13 @@ def _cmd_replace(args: argparse.Namespace) -> int:
     content = _read_content(args)
     dry_run = bool(getattr(args, "dry_run", False))
     with _session(args, write=True, dry_run=dry_run) as (ledger, context):
-        result = ledger.replace(args.unit_id, content, claim_status=args.claim_status)
+        result = ledger.replace(
+            args.unit_id,
+            content,
+            claim_status=args.claim_status,
+            base_revision=getattr(args, "base_revision", None),
+            client_event_id=getattr(args, "client_event_id", None),
+        )
     return _ok(args, "mem replace", result, context, _describe_change("replaced", result))
 
 
@@ -436,7 +506,12 @@ def _cmd_supersede(args: argparse.Namespace) -> int:
     dry_run = bool(getattr(args, "dry_run", False))
     with _session(args, write=True, dry_run=dry_run) as (ledger, context):
         result = ledger.supersede(
-            args.unit_id, content, slot=args.slot, claim_status=args.claim_status
+            args.unit_id,
+            content,
+            slot=args.slot,
+            claim_status=args.claim_status,
+            base_revision=getattr(args, "base_revision", None),
+            client_event_id=getattr(args, "client_event_id", None),
         )
     line = f"superseded {result['superseded']} -> {result['id']} (revision {result['revision']})"
     return _ok(args, "mem supersede", result, context, line)
@@ -445,9 +520,32 @@ def _cmd_supersede(args: argparse.Namespace) -> int:
 def _cmd_archive(args: argparse.Namespace) -> int:
     dry_run = bool(getattr(args, "dry_run", False))
     with _session(args, write=True, dry_run=dry_run) as (ledger, context):
-        result = ledger.archive(args.unit_id, reason=args.reason)
+        result = ledger.archive(
+            args.unit_id,
+            reason=args.reason,
+            client_event_id=getattr(args, "client_event_id", None),
+        )
     line = f"archived {result['id']}" if result["changed"] else f"{result['id']} already archived"
     return _ok(args, "mem archive", result, context, line)
+
+
+def _cmd_retract(args: argparse.Namespace) -> int:
+    dry_run = bool(getattr(args, "dry_run", False))
+    with _session(args, write=True, dry_run=dry_run) as (ledger, context):
+        result = ledger.retract(
+            args.unit_id,
+            reason=args.reason,
+            actor=getattr(args, "actor", "cli"),
+            client_event_id=getattr(args, "client_event_id", None),
+        )
+    line = (
+        f"retracted {result['id']} (history readable; "
+        f"fts={result.get('index_removed', {}).get('fts_rows', 0)} "
+        f"bigrams={result.get('index_removed', {}).get('bigram_rows', 0)} removed)"
+        if result["changed"]
+        else f"{result['id']} already retracted"
+    )
+    return _ok(args, "mem retract", result, context, line)
 
 
 def _cmd_merge(args: argparse.Namespace) -> int:
@@ -481,11 +579,102 @@ def _cmd_erase(args: argparse.Namespace) -> int:
         return _fail(args, ValueError("erase_requires_confirmation"), EXIT_UNJUDGEABLE)
     dry_run = bool(getattr(args, "dry_run", False))
     with _session(args, write=True, dry_run=dry_run) as (ledger, context):
-        result = ledger.erase(args.unit_id, reason=args.reason, actor=args.actor)
+        result = ledger.erase(
+            args.unit_id,
+            reason=args.reason,
+            actor=args.actor,
+            client_event_id=getattr(args, "client_event_id", None),
+        )
     line = (f"erased {result['id']} (receipt {result['receipt_id']}); "
             f"remaining revisions={result['remaining']['revisions']} "
             f"fts={result['remaining']['fts_rows']} bigrams={result['remaining']['bigram_rows']}")
     return _ok(args, "mem erase", result, context, line)
+
+
+def _cmd_receipt(args: argparse.Namespace) -> int:
+    with _session(args, write=False) as (ledger, context):
+        receipt = None
+        if getattr(args, "last", False):
+            rows = receipts.latest_receipts(ledger.conn, 1)
+            receipt = rows[0] if rows else None
+        elif getattr(args, "receipt_id", None):
+            receipt = receipts.get_receipt(ledger.conn, args.receipt_id)
+        else:
+            receipt = receipts.find_receipt(ledger.conn, args.client_event_id)
+        if receipt is None:
+            raise LedgerRefusedError(
+                "receipt_not_found",
+                receipt_id=getattr(args, "receipt_id", None),
+                client_event_id=getattr(args, "client_event_id", None),
+            )
+        jobs = receipts.jobs_for(ledger.conn, receipt["receipt_id"])
+    stages = receipt["stages"]
+    line = (
+        f"{receipt['receipt_id']} {receipt['state']} {receipt['operation']} "
+        f"server_seq={receipt['server_seq']} "
+        f"stages=canonical:{int(stages['canonical_committed'])} "
+        f"lexical:{int(stages['lexical_ready'])} "
+        f"semantic:{int(stages['semantic_ready'])} "
+        f"graph:{int(stages['graph_ready'])} jobs={len(jobs)}"
+    )
+    return _ok(
+        args,
+        "mem receipt",
+        {"receipt": receipt, "jobs": jobs, "db": context["db"]},
+        context,
+        line,
+    )
+
+
+def _cmd_erasures(args: argparse.Namespace) -> int:
+    dry_run = bool(getattr(args, "dry_run", False))
+    if getattr(args, "replay", None):
+        if not getattr(args, "yes", False):
+            return _fail(args, ValueError("erasure_replay_requires_confirmation"), EXIT_UNJUDGEABLE)
+        path = Path(args.replay).expanduser()
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise LedgerUnavailableError(
+                "erasure_list_unreadable", path=str(path), detail=str(exc)
+            ) from exc
+        items = payload.get("tombstones") if isinstance(payload, dict) else payload
+        if not isinstance(items, list):
+            raise ValueError("erasure_list_malformed")
+        with _session(args, write=True, dry_run=dry_run) as (ledger, context):
+            result = ledger.replay_tombstones(
+                items,
+                actor=getattr(args, "actor", "operator"),
+                client_event_id=getattr(args, "client_event_id", None),
+            )
+        line = (
+            f"replayed {result['replayed']} tombstone(s): removed "
+            f"{result['units_removed']} unit(s), already absent {result['already_absent']}"
+        )
+        return _ok(args, "mem erasures", result, context, line)
+
+    path = Path(args.export).expanduser()
+    with _session(args, write=False) as (ledger, context):
+        data = {
+            "db": context["db"],
+            "exported_at": utc_now(),
+            "tombstones": ledger.tombstones(),
+        }
+    if not dry_run:
+        try:
+            path.write_text(
+                json.dumps(data, indent=2, ensure_ascii=False, default=str),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            raise LedgerUnavailableError(
+                "erasure_export_failed", path=str(path), detail=str(exc)
+            ) from exc
+    line = (
+        f"{'would export' if dry_run else 'exported'} {len(data['tombstones'])} "
+        f"tombstone(s) to {path}"
+    )
+    return _ok(args, "mem erasures", data, context, line)
 
 
 def _cmd_conflicts(args: argparse.Namespace) -> int:
@@ -537,10 +726,10 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 def _cmd_expand(args: argparse.Namespace) -> int:
     with _session(args, write=False) as (ledger, context):
-        data = ledger.expand(args.unit_id)
+        data = ledger.expand(args.unit_id, allow_retracted=bool(getattr(args, "history", False)))
     unit = data["unit"]
     lines = [
-        f"{unit['id']}  {unit['track']}/{unit['project'] or '-'}  state={unit['state']}"
+        f"{unit['id']}  {unit['track']}/{unit['project'] or '-'}  state={data['lifecycle']}"
         f"  revision={data['current_revision']}",
         data["content"],
         f"revisions={len(data['revisions'])} events={len(data['events'])}",
@@ -964,6 +1153,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         f"fts_rows={data['fts_rows']} bigram_rows={data['bigram_rows']} bytes={data['bytes']}",
         f"by_track={data['by_track']}",
         f"by_state={data['by_state']}",
+        f"retracted={data['retracted']} receipts={data['receipts']} outbox={data['outbox']}",
         f"project_slug: assigned={data['project_slug_assigned']} "
         f"unassigned={data['project_slug_unassigned']} "
         f"(registry available={data['project_slug_map']['available']}, "
@@ -1089,6 +1279,8 @@ def _not_admitted(
 
 def _describe_add(result: dict[str, Any]) -> str:
     """Human line for ``mem add``."""
+    if result.get("replayed"):
+        return f"replayed {result['id']} (same receipt {result.get('receipt_id')})"
     if result.get("deduped"):
         return f"unchanged: identical content already active as {result['id']}"
     line = (
@@ -1103,6 +1295,8 @@ def _describe_add(result: dict[str, Any]) -> str:
 
 def _describe_change(verb: str, result: dict[str, Any]) -> str:
     """Human line for a revision-appending command."""
+    if result.get("replayed"):
+        return f"replayed {result['id']} (same receipt {result.get('receipt_id')})"
     if not result.get("changed"):
         return f"unchanged: {result['id']} already at this content (revision {result['revision']})"
     return f"{verb} {result['id']} (revision {result['revision']})"

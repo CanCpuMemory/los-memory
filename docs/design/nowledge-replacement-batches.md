@@ -176,6 +176,15 @@ Nowledge 有 40+ 子命令，替代不等于逐个复刻。**必需**：写入�
 > 语料 11-18 后无写者）。这使 B3 的"隔离库 + 真实客户端写入 + receipt 可观测"多了一半证据：
 > 真实客户端在写，但回执只到 `events`，N1–N11 的幂等键/outbox/跨设备仍未实现。
 > 回退面与相位重定见 `evolve-replacement-plan.md` §7.13。
+>
+> **进展（2026-12-09，第一增量）**：`feat/b3-write-runtime` 在隔离库上补齐了
+> `(principal, client_event_id)` 幂等与同键异载荷拒绝、持久化 receipt 三段位
+>（`canonical_committed` / `lexical_ready` / `semantic_ready`）+ 投影 outbox、
+> `base_revision` 冲突、`retract`/tombstone 与 erase 恢复重放，以及 N1–N11 的 SQLite
+> 运行时负向测试。真实客户端闭环走的是 DSH web 实际加载的 `dsh-memory-tools`，但用隔离库、
+> 未改 profile。语义索引仍缺（B2 未绿，`semantic_ready` 恒 false）；宿主工具尚未透传幂等键；
+> 跨设备/HTTP/权限 epoch 仍属 P2-03。详见
+> [`b3-write-runtime-increment.md`](b3-write-runtime-increment.md)。
 
 - **目的**：把 P2-01 的契约变成能跑的运行时，但**只在隔离库**。
 - **依赖**：B1、B2（写-查闭环要用 B2 的检索）。
