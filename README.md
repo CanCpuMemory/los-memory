@@ -20,6 +20,7 @@ Progress against the replacement goal, gap list and work packages:
 - [B1 record contract: coverage definition and reasons (2026-10-21)](docs/reports/2026-10-21-b1-record-contract.md)
 - [B2 step 1: embedding model selection (2026-10-21)](docs/reports/2026-10-21-b2-model-selection.md)
 - [B2 step 2: hybrid retrieval at production scale — gate red (2026-11-29)](docs/reports/2026-11-29-b2-step2-hybrid.md)
+- [B2a rerank / query expansion — gain, still below 0.50 (2026-12-09)](docs/reports/2026-12-09-b2a-rerank-query-expansion.md)
 - [Replacement readiness scorecard — B0–B7 at a glance (2026-11-29)](docs/reports/2026-11-29-replacement-readiness-scorecard.md)
 - [Operation report and alerting](docs/reports/2026-10-07-shadow-operation-report.md)
 - [Off-host encrypted backup and restore drill](docs/reports/2026-10-07-offhost-backup.md)
