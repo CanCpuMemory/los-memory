@@ -806,6 +806,8 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     parser.add_argument("--no-notify", action="store_true",
                         help="alert mode: record and exit non-zero, but do not push")
+    parser.add_argument("--exit-zero", action="store_true",
+                        help="alert mode: exit 0 when alerts were delivered/recorded, even if non-empty")
     args = parser.parse_args(argv)
 
     snapshot = read_snapshot()
@@ -838,6 +840,8 @@ def main(argv=None):
     row["ledger_cap"] = shadow.cap_ledger(path=LEDGER)
 
     print(json.dumps(row, ensure_ascii=False))
+    if args.exit_zero and delivery["state"] in ("pushed", "silent", "suppressed"):
+        return 0
     return 1 if (alerts or delivery["state"] == "failed") else 0
 
 if __name__ == "__main__":

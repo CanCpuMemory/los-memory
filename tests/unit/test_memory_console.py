@@ -782,6 +782,22 @@ def test_alert_mode_exits_nonzero_and_records_the_alert(console, monkeypatch, tm
     assert [alert["code"] for alert in rows[0]["alerts"]] == ["memory_write_path_missing"]
 
 
+def test_alert_mode_exit_zero_treats_delivered_alerts_as_success(console, monkeypatch, tmp_path):
+    console.LEDGER = tmp_path / "console-alerts.jsonl"
+    broken = healthy_state(console, write_path={"exists": False, "path": "/tmp/nope"})
+    monkeypatch.setattr(console, "collect", lambda snapshot=None: broken)
+    monkeypatch.setattr(console, "read_snapshot", lambda: None)
+    monkeypatch.setattr(console, "write_snapshot", lambda *a, **k: None)
+    monkeypatch.setattr(console, "deliver",
+                        lambda *a, **k: {"state": "pushed", "key": "test", "detail": "ok"})
+
+    code = console.main(["alert", "--exit-zero"])
+
+    assert code == 0, "a delivered alert set is a successful alert run"
+    rows = [json.loads(line) for line in console.LEDGER.read_text().splitlines() if line]
+    assert [alert["code"] for alert in rows[0]["alerts"]] == ["memory_write_path_missing"]
+
+
 def test_alert_ledger_cap_addresses_this_scripts_ledger(console, tmp_path):
     """`alert` owns a second ledger, so it must cap that one, not the shadow's."""
     console.LEDGER = tmp_path / "console-alerts.jsonl"
