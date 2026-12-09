@@ -9,7 +9,8 @@
 
 ### 优先级（P0 → P2 → Blocked）
 
-- [ ] **[P0] B3 × adapter 回执复验**：受控临时库已验证 `client_event_id` 首写、同键重放（同 receipt）、`base_revision` 冲突与冲突重放；生产库仍是 schema v2（7,413 units / 0 receipts），生产窗口的写入/重启/回执验证待做。adapter 最小 CI（测试/parity/smoke）已加，GitHub run 48333487639 通过。
+- [x] **[P0] B3 × adapter 受控临时库回执验证**：已验证 `client_event_id` 首写、同键重放（同 receipt）、`base_revision` 冲突与冲突重放；adapter 最小 CI（测试/parity/smoke）已加，GitHub run 48333487639 通过。
+- [ ] **[P0] B3 × adapter 生产回执复验**：生产库仍是 schema v2（7,413 units / 0 receipts）；在明确窗口写入、重启后确认 receipt、同键重放、`base_revision` 冲突和 `ledger_busy` 重试。
 - [ ] **[P1] B2a 仍未转绿**：40 例 `auto + full` 语义 0.675 / 0.700 / 0.75，`auto + Jina CE` 0.675 / 0.700 / 0.70；字面 recall 1.0、prefix 0。下一步只做查询改写或更强 reranker，按 21 + 40 例双尺子判；不要把 CE 设为默认。
 - [ ] **[P2] 本地属性测试环境**：安装 `hypothesis` 或固定含它的测试环境，补跑 `tests/unit/test_ledger_invariants.py`、`tests/unit/test_ledger_properties.py`；当前本地全量是在排除这两个模块和既有 thread-local flaky 后 1,216 passed / 2 skipped。
 - [ ] **[Blocked] B6/B7 cutover 尚未开始**：没有可合并的 B6/B7 分支、白名单或回滚脚本；下面单列阻塞与回滚前提。
