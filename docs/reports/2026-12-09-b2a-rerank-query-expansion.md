@@ -24,9 +24,10 @@
 5. **跨语言是 p05/p09 的主因**：中文查询对英文记录，e5 排名 10335 / 10044；人工英文
    翻译后分别是 **1 / 17**。离线 Argos zh→en 翻译质量不足（p05 的翻译丢掉了
    flowchart/edge/node 这些关键词），不能直接替代。
-6. **字面类没有退化（干净 baseline）**：`lexical-fill + full` 字面 recall@5 **1.0** 且前缀
-   0 违规；`RRF + full` 字面 recall 也是 **1.0**，但会重排 lexical top-20（12 例前缀违规）。
-   因此生产要么保留 literal fast path/`lexical-fill`，要么接受 RRF 重排并单独保证字面召回。
+6. **字面 contract 已定案**：保留 lexical-fill fast path，RRF 只作用于语义重排。`auto`
+   在 40 例上把 17 例按查询特征路由到 fast path、23 例走 RRF；fast path 字面 recall@5 **1.0**、
+   前缀违规 **0**，只用 e5 填空、不跑 cross-encoder。RRF 的 12 个前缀违规仅在强制 RRF 诊断模式
+   出现，不是生产默认。
 7. **40 例也没有转绿**：按 project 过滤后的干净 baseline，e5 full 的语义指标是
    **0.675 / 0.6667 / 0.75**；修正后的 Jina CE 重跑把 MRR 抬到 **0.7167**，但语义
    recall 仍是 **0.675**、best@20 仍是 **0.75**，改写子类 **0.2**。21 例的增量没有
@@ -191,22 +192,24 @@ union@100 只有 0.571，union@300 0.667；人工翻译的对应值是 0.619 / 0
 
 ## 4. 40 例回归：project 过滤后的干净基线
 
-| 指标 | lexical-fill + full | lexical-fill + sentence | RRF + full | RRF + sentence |
-| --- | --- | --- | --- | --- |
-| 语义 recall@5 | 0.675 | 0.675 | 0.675 | **0.700** |
-| 语义 MRR@10 | 0.6667 | 0.6967 | **0.700** | **0.705** |
-| 语义 best@20 | 0.75 | **0.80** | 0.75 | **0.80** |
-| 字面 recall@5 | **1.0** | 0.9 | **1.0** | 0.9 |
-| 字面前缀违规 | 0 | 0 | 12 | 12 |
+| 指标 | auto + full | auto + Jina CE | lexical-fill + full | lexical-fill + sentence | RRF + full | RRF + sentence |
+| --- | --- | --- | --- | --- | --- | --- |
+| 语义 recall@5 | 0.675 | 0.675 | 0.675 | 0.675 | 0.675 | **0.700** |
+| 语义 MRR@10 | **0.700** | **0.700** | 0.6667 | 0.6967 | **0.700** | **0.705** |
+| 语义 best@20 | **0.75** | 0.70 | **0.75** | **0.80** | **0.75** | **0.80** |
+| 字面 recall@5 | **1.0** | **1.0** | **1.0** | 0.9 | **1.0** | 0.9 |
+| 字面前缀违规 | 0 | 0 | 0 | 0 | 12（RRF 重排） | 12（RRF 重排） |
 
 旧表的 0.700 是未按 project 过滤的基线；过滤掉跨项目候选后，干净基线是 **0.675 / 0.6667 / 0.75**。
-RRF + full 把 MRR 抬到 **0.700**，但语义 recall 没变；RRF + sentence 把 recall 抬到 0.700、
-best@20 抬到 0.80，仍低于 0.85。句级通道的字面类降到 0.9，RRF 的 12 个前缀违规是重排的预期
-副作用，不能直接作为生产默认。
+`auto` 是生产 contract：17 例按查询特征走 lexical-fill fast path，23 例走 RRF；fast path 保留
+lexical 前缀，只用 e5 填空，不跑 cross-encoder，所以字面 recall 1.0、前缀违规 0。RRF+full 的
+MRR 也是 0.700，但语义 recall 没变；RRF+sentence 把 recall 抬到 0.700、best@20 0.80，仍低于 0.85。
+RRF 的 12 个前缀违规是重排的预期副作用，不能直接作为生产默认。auto + Jina CE 的 MRR 仍是
+0.700，但 best@20 从 0.75 降到 0.70，所以 CE 只保留为语义分支的诊断，不作为默认。
 
 修正后的 40 例 CE 重跑确认 MRR **0.7167**，但语义 recall **0.675**、best@20 **0.75**、
 改写子类 **0.2** 没变。按 clean baseline，**40 例门槛仍是红的**；21 例的 +0.19 recall
-没有平移到 40 例的语义 recall。
+没有平移到 40 例的语义 recall。CE 只作为语义分支的候选，不改变 literal fast path。
 
 ## 5. 判定与下一步
 

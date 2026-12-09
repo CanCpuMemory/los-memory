@@ -45,22 +45,22 @@ venv; the repo itself keeps zero runtime dependencies.
 /tmp/b2env/bin/python tools/spikes/b2a-rerank/probes.py \
   --reranker /tmp/b2models/jina-reranker --translations /tmp/b2a-translations.json
 
-# 40-case regression: RRF over lexical + full-record vectors (default;
-# topk=100, unlike the old 300 that made the report irreproducible)
+# 40-case contract run (default): literal queries keep lexical-fill;
+# semantic queries use RRF.  topk=100, unlike the old 300.
 /tmp/b2env/bin/python tools/spikes/b2a-rerank/cases40.py \
-  --fusion rrf --semantic full
+  --fusion auto --semantic full
 
-# literal-prefix-preserving variant (the pre-RRF contract)
+# force pure lexical-fill (prefix-preserving diagnostic)
 /tmp/b2env/bin/python tools/spikes/b2a-rerank/cases40.py \
   --fusion lexical-fill --semantic full
 
-# sentence-level semantic channel (uses the cache written by probes.py)
+# force RRF everywhere (diagnostic; not the production contract)
 /tmp/b2env/bin/python tools/spikes/b2a-rerank/cases40.py \
-  --fusion rrf --semantic sentence
+  --fusion rrf --semantic full
 
-# 40-case with the cross-encoder filling semantic slots (~20 s/case)
+# 40-case with the cross-encoder on the semantic branch
 /tmp/b2env/bin/python tools/spikes/b2a-rerank/cases40.py \
-  --reranker /tmp/b2models/jina-reranker
+  --fusion auto --reranker /tmp/b2models/jina-reranker
 ```
 
 ## Clean baseline after the evaluation fixes
@@ -71,7 +71,7 @@ while the report used 100, the bilingual CE scored only the Chinese query,
 and the 40-case semantic path ignored `scope.project`. The scripts now read
 `pad_token_id` from `config.json`, default to topk 100, score bilingual CE as
 `max(zh, en)`, filter 40-case candidates through `record_facets`, and expose
-`--fusion rrf|lexical-fill` / `--semantic full|sentence`.
+`--fusion auto|rrf|lexical-fill` / `--semantic full|sentence`; `auto` is the contract default.
 
 Measured after those fixes on the same frozen snapshot and 256-token index:
 
@@ -81,20 +81,27 @@ Measured after those fixes on the same frozen snapshot and 256-token index:
 
 | 40-case run | semantic r@5 | semantic MRR | semantic best@20 | literal r@5 | prefix violations |
 | --- | --- | --- | --- | --- | --- |
+| auto + full (17 fast / 23 RRF) | 0.675 | 0.700 | 0.75 | 1.0 | 0 |
+| auto + Jina CE (semantic branch) | 0.675 | 0.700 | 0.70 | 1.0 | 0 |
 | lexical-fill + full | 0.675 | 0.6667 | 0.75 | 1.0 | 0 |
 | lexical-fill + sentence | 0.675 | 0.6967 | 0.80 | 0.9 | 0 |
 | lexical-fill + Jina CE | 0.675 | 0.7167 | 0.75 | 1.0 | 0 |
 | RRF + full | 0.675 | 0.700 | 0.75 | 1.0 | 12 |
 | RRF + sentence | 0.700 | 0.705 | 0.80 | 0.9 | 12 |
 
-The RRF rows deliberately reorder the lexical top-20, so the 12 prefix
-violations are not a bug in the fusion; they are the reason a production
-literal fast path (or `lexical-fill`) is still required. RRF still exits 1 if
-literal recall drops below lexical. Category movement with RRF+full:
-Chinese short 0.8 -> 1.0, relational multihop 0.4 -> 0.5, semantic paraphrase
-0.0 -> 0.2. The 40-case Jina CE rerun confirms MRR 0.7167 but semantic recall@5
-stays 0.675 and best@20 stays 0.75, so the 40-case gate remains red
-(recall@5 and best@20 below 0.70 / 0.85; paraphrase subclass 0.2).
+`auto` is the production contract: `is_literal_query()` routes paths,
+extensions, underscored/hex identifiers, digit-bearing tokens, acronyms and
+short CJK terms to the lexical-fill fast path; all other queries use RRF. The
+rule is query-feature based, not category based, so the eval labels cannot
+decide routing. The fast path keeps the lexical prefix byte-identical and uses
+only the cheap e5 channel to fill empty slots; it does not run the
+cross-encoder. The 17 fast-path cases have zero prefix violations; the 23 RRF
+cases may reorder and are reported separately. Forced RRF rows are diagnostics,
+not the production contract. On the semantic branch, Jina CE keeps MRR 0.700
+but lowers best@20 from 0.75 to 0.70, so CE is not the default. The forced
+lexical-fill + CE diagnostic confirms MRR 0.7167 but semantic recall@5 stays
+0.675 and best@20 stays 0.75; the 40-case gate remains red (recall@5 and
+best@20 below 0.70 / 0.85; paraphrase subclass 0.2).
 
 ## What the spike established
 
