@@ -6,10 +6,13 @@
 - [x] B2a 评测修复与 lexical fast path 已合入：`CanCpuMemory/los-memory#3`（`05ebbd1`）；默认 `--fusion auto`，字面前缀 0 违规。
 - [x] B3 写运行时已合入：`CanCpuMemory/los-memory#4`（`29e31d9`）；refused replay、`ledger_busy`、`base_revision` 与 N1–N11 运行时测试已进 main。
 - [x] Adapter v1.1 已合并：`LosEcher/dsh-memory-tools#1`（`80eaa22`）；91 tests、smoke、parity 通过。
-- [ ] **B2a 仍未转绿**：40 例 `auto + full` 语义 0.675 / 0.700 / 0.75，`auto + Jina CE` 0.675 / 0.700 / 0.70；字面 recall 1.0、prefix 0。下一步只做查询改写或更强 reranker，按 21 + 40 例双尺子判；不要把 CE 设为默认。
-- [ ] **B3 × adapter 生产回执复验**：生产库已是 schema v2（7,413 units / 0 receipts）；用受控写入带 `client_event_id`，确认 receipt / `replayed` / `base_revision` 冲突路径，再检索命中和同键重放。表存在不等于写入路径已验证。
-- [ ] **本地属性测试环境**：安装 `hypothesis` 或固定含它的测试环境，补跑 `tests/unit/test_ledger_invariants.py`、`tests/unit/test_ledger_properties.py`；当前本地全量是在排除这两个模块和既有 thread-local flaky 后 1,216 passed / 2 skipped。
-- [ ] **B6/B7 cutover 尚未开始**：没有可合并的 B6/B7 分支、白名单或回滚脚本；下面单列阻塞与回滚前提。
+
+### 优先级（P0 → P2 → Blocked）
+
+- [ ] **[P0] B3 × adapter 回执复验**：受控临时库已验证 `client_event_id` 首写、同键重放（同 receipt）、`base_revision` 冲突与冲突重放；生产库仍是 schema v2（7,413 units / 0 receipts），生产窗口的写入/重启/回执验证待做。adapter 最小 CI（测试/parity/smoke）workflow 已加，GitHub 首跑待确认。
+- [ ] **[P1] B2a 仍未转绿**：40 例 `auto + full` 语义 0.675 / 0.700 / 0.75，`auto + Jina CE` 0.675 / 0.700 / 0.70；字面 recall 1.0、prefix 0。下一步只做查询改写或更强 reranker，按 21 + 40 例双尺子判；不要把 CE 设为默认。
+- [ ] **[P2] 本地属性测试环境**：安装 `hypothesis` 或固定含它的测试环境，补跑 `tests/unit/test_ledger_invariants.py`、`tests/unit/test_ledger_properties.py`；当前本地全量是在排除这两个模块和既有 thread-local flaky 后 1,216 passed / 2 skipped。
+- [ ] **[Blocked] B6/B7 cutover 尚未开始**：没有可合并的 B6/B7 分支、白名单或回滚脚本；下面单列阻塞与回滚前提。
 
 ### B6 读路径切换：阻塞项
 
