@@ -49,6 +49,9 @@ units.retracted_at TEXT
 - payload hash 覆盖客户端提交的字段（track/content/project/branch/slot/day/claim_status/
   origin/actor/asserted_at/on_conflict），在服务端默认值（daily 的 day）和 slug→hash 解析之前计算，
   所以“同一次客户端请求”重试会命中，而换一个 project 别名会被判为不同载荷。
+- 锁竞争：`MEMORY_SERVICE_BUSY_MS` 控制 SQLite busy budget（默认 30000 ms）。超过预算时
+  CLI 返回 `error.code = ledger_busy`（exit 2，判不了但可重试），MCP 返回 `isError: true`；
+  调用方必须用同一个 `client_event_id` 重试，由 receipt 判定前一次是否已提交。
 
 ## 3. Receipt 三段位与 outbox
 
@@ -138,8 +141,9 @@ await registry.memory.execute({
 ```
 
 边界：没有改 web profile、没有重启宿主、没有写生产库；这是“真实客户端代码 + 真实 CLI +
-隔离库”的闭环，不是一次在线 web 会话。宿主工具当前不生成、不透传 `client_event_id`，
-所以这条闭环验证的是写入与检索；幂等由 CLI/MCP 的 `--event-id` / `client_event_id` 单独验证。
+隔离库”的闭环，不是一次在线 web 会话。宿主工具（`dsh-memory-tools` v1.1）已透传
+`client_event_id` / `base_revision` 并回显 receipt；本仓的闭环验证仍只证明写入与检索，
+幂等/冲突由 CLI/MCP 的 `--event-id` / `client_event_id` 与宿主工具测试分别验证。
 
 ## 7. 测试与迁移证据
 

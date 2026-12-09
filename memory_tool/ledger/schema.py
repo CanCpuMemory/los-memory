@@ -30,6 +30,13 @@ SCHEMA_VERSION = 2
 #: tool: a caller must be able to point the runtime at a scratch file.
 DB_ENV = "MEMORY_SERVICE_DB"
 
+#: Optional SQLite lock-wait budget.  The host plugin sets 5 s for reads and
+#: interactive writes, 30 s for imports; the default preserves the old 30 s.
+BUSY_ENV = "MEMORY_SERVICE_BUSY_MS"
+DEFAULT_BUSY_MS = 30_000
+MIN_BUSY_MS = 100
+MAX_BUSY_MS = 300_000
+
 #: Default location. Not a profile directory on purpose — see the module docstring.
 DEFAULT_DB_PATH = "~/.local/share/los-memory/service.sqlite3"
 
@@ -75,6 +82,17 @@ class LedgerUnavailableError(LedgerError):
     """
 
     code = "ledger_unavailable"
+
+
+class LedgerBusyError(LedgerUnavailableError):
+    """The database stayed locked past the caller's busy budget.
+
+    This is a *retryable* cannot-judge result, not a business refusal: the
+    caller should retry the same write with the same ``client_event_id`` so the
+    receipt can decide whether the earlier attempt committed.
+    """
+
+    code = "ledger_busy"
 
 
 class LedgerRefusedError(LedgerError):
@@ -258,6 +276,31 @@ def resolve_service_db(explicit: str | None = None) -> str:
     return os.path.expanduser(DEFAULT_DB_PATH)
 
 
+def busy_timeout_ms() -> int:
+    """Resolve ``MEMORY_SERVICE_BUSY_MS`` with a bounded, validated budget."""
+    raw = os.environ.get(BUSY_ENV)
+    if raw is None or raw.strip() == "":
+        return DEFAULT_BUSY_MS
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise LedgerUnavailableError(
+            "service_busy_timeout_invalid", value=raw, hint=f"{BUSY_ENV} must be an integer"
+        ) from exc
+    if not MIN_BUSY_MS <= value <= MAX_BUSY_MS:
+        raise LedgerUnavailableError(
+            "service_busy_timeout_invalid", value=value,
+            hint=f"{BUSY_ENV} must be in {MIN_BUSY_MS}..{MAX_BUSY_MS}",
+        )
+    return value
+
+
+def is_busy_error(exc: sqlite3.Error) -> bool:
+    """Whether a SQLite error is lock contention (retryable, not corruption)."""
+    text = str(exc).lower()
+    return "database is locked" in text or "database table is locked" in text or "database is busy" in text
+
+
 def connect(db_path: str, create: bool = False) -> sqlite3.Connection:
     """Open the ledger.
 
@@ -282,22 +325,31 @@ def connect(db_path: str, create: bool = False) -> sqlite3.Connection:
             db=db_path,
             hint=f"create it with `los-memory mem add ...` or `los-memory mem init --db {db_path}`",
         )
+    busy_ms = busy_timeout_ms()
     if exists:
         try:
-            conn = sqlite3.connect(str(path), timeout=30.0)
+            conn = sqlite3.connect(str(path), timeout=busy_ms / 1000.0)
         except sqlite3.Error as exc:  # pragma: no cover - filesystem level failure
             raise LedgerUnavailableError(
                 "service_ledger_unopenable", db=db_path, detail=str(exc)
             ) from exc
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(path), timeout=30.0)
+        conn = sqlite3.connect(str(path), timeout=busy_ms / 1000.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
     try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(f"PRAGMA busy_timeout={busy_ms}")
         init_schema(conn)
+    except sqlite3.OperationalError as exc:
+        conn.close()
+        if is_busy_error(exc):
+            raise LedgerBusyError(
+                "ledger_busy",
+                hint="another writer holds the ledger; retry with the same client_event_id",
+            ) from exc
+        raise
     except LedgerError:
         conn.close()
         raise

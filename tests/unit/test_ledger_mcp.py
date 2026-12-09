@@ -269,3 +269,20 @@ def test_write_receipt_retract_and_history_through_mcp(tmp_path: Path) -> None:
         assert history["content"] == "withdraw me 7788"
     finally:
         conn.close()
+
+
+def test_busy_lock_is_a_tool_error_not_a_crash(tmp_path: Path, monkeypatch) -> None:
+    """A locked ledger returns isError, so the server stays alive for the retry."""
+    monkeypatch.setenv("MEMORY_SERVICE_BUSY_MS", "100")
+    db = tmp_path / "busy-mcp.sqlite3"
+    conn = open_conn(db)
+    holder = schema.connect(str(db))
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        response = call(conn, "memory_add", {"track": "memory", "content": "busy"})
+        assert response["result"]["isError"] is True
+        assert "LedgerBusyError" in response["result"]["content"][0]["text"]
+    finally:
+        holder.rollback()
+        holder.close()
+        conn.close()

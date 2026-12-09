@@ -454,6 +454,17 @@ def run(args: argparse.Namespace) -> int:
         return _fail(args, exc, EXIT_UNJUDGEABLE)
     except ValueError as exc:
         return _fail(args, exc, EXIT_UNJUDGEABLE)
+    except sqlite3.OperationalError as exc:
+        if schema.is_busy_error(exc):
+            return _fail(
+                args,
+                schema.LedgerBusyError(
+                    "ledger_busy",
+                    hint="another writer holds the ledger; retry with the same client_event_id",
+                ),
+                EXIT_UNJUDGEABLE,
+            )
+        return _fail(args, exc, EXIT_UNJUDGEABLE)
     except (sqlite3.Error, OSError) as exc:
         return _fail(args, exc, EXIT_UNJUDGEABLE)
     except Exception as exc:  # noqa: BLE001 - fail closed, never report success on a crash

@@ -347,3 +347,24 @@ def test_receipt_and_retract_are_first_class_cli_actions(
     out = payload(capsys)
     assert code == cli.EXIT_OK
     assert out["data"]["lifecycle"] == "retracted"
+
+
+def test_busy_lock_returns_ledger_busy_and_exit_two(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock held past MEMORY_SERVICE_BUSY_MS is a typed retry, not success."""
+    db = tmp_path / "busy.sqlite3"
+    seed(db)
+    holder = schema.connect(str(db))
+    holder.execute("BEGIN IMMEDIATE")
+    try:
+        monkeypatch.setenv("MEMORY_SERVICE_BUSY_MS", "100")
+        code = invoke(["add", "--track", "memory", "--content", "blocked write"], db)
+        out = payload(capsys)
+        assert code == cli.EXIT_UNJUDGEABLE
+        assert out["ok"] is False
+        assert out["error"]["code"] == "ledger_busy"
+        assert "client_event_id" in out["details"]["hint"]
+    finally:
+        holder.rollback()
+        holder.close()

@@ -17,13 +17,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
 
 from .ledger import schema
 from .ledger import receipts as ledger_receipts
-from .ledger.schema import LedgerRefusedError
+from .ledger.schema import LedgerBusyError, LedgerRefusedError, LedgerUnavailableError
 from .ledger.store import MAX_RESULTS, Ledger
 
 INSTRUCTIONS = (
@@ -416,7 +417,24 @@ def dispatch(conn, request: Any, db_path: str = "") -> dict | None:
         ledger = Ledger(conn)
         try:
             payload = _call_tool(ledger, name, arguments, db_path)
-        except (LedgerRefusedError, ValueError) as exc:
+        except sqlite3.OperationalError as exc:
+            if schema.is_busy_error(exc):
+                busy = LedgerBusyError(
+                    "ledger_busy",
+                    hint="another writer holds the ledger; retry with the same client_event_id",
+                )
+                response["result"] = {
+                    "content": [{"type": "text", "text": f"{type(busy).__name__}: {busy}"}],
+                    "isError": True,
+                }
+            else:
+                unavailable = LedgerUnavailableError("ledger_unavailable", detail=str(exc))
+                response["result"] = {
+                    "content": [{"type": "text", "text": f"{type(unavailable).__name__}: {unavailable}"}],
+                    "isError": True,
+                }
+            return response
+        except (LedgerRefusedError, LedgerUnavailableError, ValueError) as exc:
             response["result"] = {
                 "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}],
                 "isError": True,
