@@ -10,7 +10,7 @@ belong in this repository.
 | file | purpose |
 | --- | --- |
 | `probes.py` | baseline + top-k ceiling, PRF, title fusion, sentence max, CJK bigram IDF, cross-encoder, bilingual cross-encoder |
-| `cases40.py` | 40-case hybrid regression: lexical order preserved, semantic fill only |
+| `cases40.py` | 40-case hybrid regression: RRF or lexical-fill; semantic `full` or `sentence`; project-scoped candidates |
 
 ## Models
 
@@ -45,13 +45,54 @@ venv; the repo itself keeps zero runtime dependencies.
 /tmp/b2env/bin/python tools/spikes/b2a-rerank/probes.py \
   --reranker /tmp/b2models/jina-reranker --translations /tmp/b2a-translations.json
 
-# 40-case regression (fast; uses the sentence cache written by probes.py)
-/tmp/b2env/bin/python tools/spikes/b2a-rerank/cases40.py
+# 40-case regression: RRF over lexical + full-record vectors (default;
+# topk=100, unlike the old 300 that made the report irreproducible)
+/tmp/b2env/bin/python tools/spikes/b2a-rerank/cases40.py \
+  --fusion rrf --semantic full
+
+# literal-prefix-preserving variant (the pre-RRF contract)
+/tmp/b2env/bin/python tools/spikes/b2a-rerank/cases40.py \
+  --fusion lexical-fill --semantic full
+
+# sentence-level semantic channel (uses the cache written by probes.py)
+/tmp/b2env/bin/python tools/spikes/b2a-rerank/cases40.py \
+  --fusion rrf --semantic sentence
 
 # 40-case with the cross-encoder filling semantic slots (~20 s/case)
 /tmp/b2env/bin/python tools/spikes/b2a-rerank/cases40.py \
   --reranker /tmp/b2models/jina-reranker
 ```
+
+## Clean baseline after the evaluation fixes
+
+The first version of these scripts had four evaluation defects: the XLM-R
+pad id was hard-coded to 0 (Jina's config says 1), `--topk` defaulted to 300
+while the report used 100, the bilingual CE scored only the Chinese query,
+and the 40-case semantic path ignored `scope.project`. The scripts now read
+`pad_token_id` from `config.json`, default to topk 100, score bilingual CE as
+`max(zh, en)`, filter 40-case candidates through `record_facets`, and expose
+`--fusion rrf|lexical-fill` / `--semantic full|sentence`.
+
+Measured after those fixes on the same frozen snapshot and 256-token index:
+
+| 21-case probe | recall@5 | MRR@10 | best@20 |
+| --- | --- | --- | --- |
+| e5 baseline (unchanged) | 0.1905 | 0.0952 | 0.3810 |
+
+| 40-case run | semantic r@5 | semantic MRR | semantic best@20 | literal r@5 | prefix violations |
+| --- | --- | --- | --- | --- | --- |
+| lexical-fill + full | 0.675 | 0.6667 | 0.75 | 1.0 | 0 |
+| lexical-fill + sentence | 0.675 | 0.6967 | 0.80 | 0.9 | 0 |
+| RRF + full | 0.675 | 0.700 | 0.75 | 1.0 | 12 |
+| RRF + sentence | 0.700 | 0.705 | 0.80 | 0.9 | 12 |
+
+The RRF rows deliberately reorder the lexical top-20, so the 12 prefix
+violations are not a bug in the fusion; they are the reason a production
+literal fast path (or `lexical-fill`) is still required. RRF still exits 1 if
+literal recall drops below lexical. Category movement with RRF+full:
+Chinese short 0.8 -> 1.0, relational multihop 0.4 -> 0.5, semantic paraphrase
+0.0 -> 0.2. The 40-case gate remains red: semantic recall@5 and best@20 are
+below 0.70 / 0.85, and the paraphrase subclass is 0.2.
 
 ## What the spike established
 
@@ -60,12 +101,13 @@ venv; the repo itself keeps zero runtime dependencies.
   candidates that are never retrieved.
 - Query-side PRF and title fusion did not improve recall@5. CJK bigram IDF alone
   was worse than e5 (0.143 recall@5).
-- Sentence-level max similarity and a bge cross-encoder both reached 0.238
-  recall@5, up from 0.190 but far from the 0.50 target.
-- A bilingual (zh + en) candidate union plus the Jina reranker reached 0.381
-  recall@5 and 0.210 MRR@10: a real gain, still below 0.50. The English queries
-  were manual upper-bound inputs; the offline Argos zh→en model was too weak on
-  technical terms to be a deployable substitute.
+- Sentence-level max similarity reached 0.238 recall@5, up from 0.190 but far
+  from the 0.50 target. The earlier bge cross-encoder number is not quoted here:
+  it used the same wrong pad id and has not been recomputed.
+- A bilingual (zh + en) candidate union plus the corrected Jina reranker reached
+  0.381 recall@5, 0.290 MRR@10 and 0.476 best@20: a real gain, still below 0.50.
+  The English queries were manual upper-bound inputs; the offline Argos zh→en
+  model was too weak on technical terms to be a deployable substitute.
 - The lexical prefix stayed byte-identical in the 40-case check, and literal
   recall@5 was unchanged at 0.9.
 

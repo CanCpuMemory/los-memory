@@ -87,7 +87,14 @@ class CrossEncoder:
         root = Path(model_dir)
         self.tok = Tokenizer.from_file(str(root / "tokenizer.json"))
         self.tok.enable_truncation(max_length=max_len)
-        self.tok.enable_padding(pad_id=0, pad_token="[PAD]")
+        # XLM-R uses pad_token_id=1; BERT uses 0. Read the model config rather
+        # than hard-coding [PAD] (which is not in the XLM-R vocabulary).
+        config_path = root / "config.json"
+        pad_id = 0
+        if config_path.is_file():
+            pad_id = int(json.loads(config_path.read_text(encoding="utf-8")).get("pad_token_id", 0))
+        pad_token = self.tok.id_to_token(pad_id) or "[PAD]"
+        self.tok.enable_padding(pad_id=pad_id, pad_token=pad_token)
         self.sess = ort.InferenceSession(str(root / "model_quantized.onnx"),
                                          providers=["CPUExecutionProvider"])
         self.names = {item.name for item in self.sess.get_inputs()}
@@ -212,7 +219,7 @@ def main() -> int:
     ap.add_argument("--probes", default=str(EVAL / "paraphrase-probes.jsonl"))
     ap.add_argument("--title-cache", default="/tmp/b2a_title_vecs.npz")
     ap.add_argument("--sentence-cache", default="/tmp/b2a_sentence_vecs.npz")
-    ap.add_argument("--topk", type=int, default=300)
+    ap.add_argument("--topk", type=int, default=100)
     args = ap.parse_args()
 
     probes = load_probes(Path(args.probes))
@@ -302,7 +309,12 @@ def main() -> int:
             if en is not None:
                 cand += [ids[j] for j in np.argsort(-(mat @ en[i]))[:args.topk]]
                 cand = list(dict.fromkeys(cand))
-            scores = ce.score(str(p["query"]), [texts[sid] for sid in cand])
+            zh = ce.score(str(p["query"]), [texts[sid] for sid in cand])
+            if en is not None:
+                english = ce.score(str(mapping[p["id"]]), [texts[sid] for sid in cand])
+                scores = np.maximum(zh, english)
+            else:
+                scores = zh
             rankings.append([cand[j] for j in np.argsort(-scores)][:20])
         print(label, json.dumps(metrics(rankings, probes), ensure_ascii=False))
     return 0
