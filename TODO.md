@@ -41,6 +41,23 @@
 - 回滚前保留旧库只读窗口和备份；回滚后重放擦除清单，确认被删记忆不复活。
 - RPO ≤24h / RTO ≤1h；回退演练必须在隔离环境成功一次。当前没有可执行的回滚脚本，不能把设计文档当成回滚面。
 
+### Codex 评审结论（2026-12-09）
+
+- 当前只能做 **dry-run / fail-closed 的切换控制面脚手架**，不能启动 B6/B7；B2 仍红，B6 依赖不满足。
+- B6 读路径 allowlist 与 B7 写入口 allowlist 必须分开建模；`~/.dsh/memory-inject/dw-allowlist.json` 只可借鉴审计字段，不能复用为 B7 授权源。
+- B6 证据至少要绑定 `request_id/event_id + query_digest + form + scope + epoch`；`cli`、探针、fixture、人工重放必须排除；DSH 份额单列；compare-pending 可并行采集，但未 drain 不得算作已完成对照证据。
+- B7 判据应机器可验证：版本化 epoch manifest、唯一 enabled writer、Nowledge 只读 336h、RPO≤24h / RTO≤1h；回滚按“冻结新写 → 导出事件 → 映射验证 → 隔离回灌 → 擦除重放 → 恢复旧写”的顺序执行，关键步骤必须人工确认。
+- 最小 PR 边界：B6/B7 allowlist schema、phase/epoch manifest、dry-run plan、三态退出码、默认拒绝未知客户端/形态/入口、rollback dry-run 和负向测试；不得改默认读路由、禁写 Nowledge、迁移生产库或做双写。
+- 职责分工：独立 orchestrator 管切换编排；los-memory runtime 管 epoch/幂等/receipt/拒绝旧写；adapter 保持薄，只传客户端身份、request id、epoch 和 fallback，不负责跨系统切换。
+
+### 待用户拍板（B6/B7）
+
+- B6 的 30 条门槛是“每个实际客户端各 30”，还是“非 CLI 总量 30 + DSH 单独 30”？
+- query tap 是否允许保留脱敏 query digest/样本，保留多久？
+- B7 cutover orchestrator 放在 los-memory 仓库内，还是独立部署控制仓？
+- 回滚时旧库允许接收哪些事件类型，哪些映射异常必须人工处理？
+- B2 未通过时，是否允许 B6 dry-run 之外的读流量实验？
+
 ## Dual-track migration (approved 2026-09-26)
 
 - [x] Isolated canonical Nowledge mirror, revision history, refresh receipts and read-only SSH MCP.
