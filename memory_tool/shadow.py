@@ -696,6 +696,8 @@ def metering(conn, space="default", hours=METERING_WINDOW_HOURS):
 def status(conn, space="default"):
     row = conn.execute("SELECT count(*) total, sum(active) active, min(verified_at) oldest_verified_at "
                        "FROM records WHERE space=?", (space,)).fetchone()
+    active_oldest = conn.execute(
+        "SELECT min(verified_at) FROM records WHERE space=? AND active=1", (space,)).fetchone()[0]
     saved = conn.execute("SELECT value FROM state WHERE key=?", ("sync:" + space,)).fetchone()
     errors = conn.execute("SELECT count(*) FROM attempts WHERE space=? AND error IS NOT NULL",
                           (space,)).fetchone()[0]
@@ -710,7 +712,8 @@ def status(conn, space="default"):
         "SELECT source_id, failed_at, error FROM sync_errors WHERE space=? "
         "ORDER BY failed_at DESC LIMIT 5", (space,)).fetchall()
     return {"shadow": True, "primary": "nowledge-mem", "space_id": space,
-            **dict(row), "unresolved_errors": errors, "sync": json.loads(saved[0]) if saved else None,
+            **dict(row), "oldest_active_verified_at": active_oldest,
+            "unresolved_errors": errors, "sync": json.loads(saved[0]) if saved else None,
             "search_index": {"indexed": indexed, "records": total, "state": index_state,
                              "hint": "run `python3 -m memory_tool.shadow reindex`"
                                      if index_state == "not_built" else None},

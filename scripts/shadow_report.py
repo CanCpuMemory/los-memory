@@ -81,13 +81,35 @@ def fetch_status():
                   f"c = sqlite3.connect(os.path.expanduser({M3_DB!r}))\n"
                   "r = c.execute('SELECT count(*), sum(active), min(verified_at), max(verified_at) "
                   "FROM records').fetchone()\n"
+                  "a = c.execute('SELECT min(verified_at) FROM records WHERE active=1').fetchone()[0]\n"
                   "print(json.dumps({'total': r[0], 'active': r[1], "
-                  "'oldest_verified_at': r[2], 'max_verified_at': r[3], 'source': 'sqlite-direct'}))\n"
+                  "'oldest_verified_at': r[2], 'oldest_active_verified_at': a, "
+                  "'max_verified_at': r[3], 'source': 'sqlite-direct'}))\n"
                   "PY")
         result = ssh(M3_HOST, script)
     if result.returncode != 0:
         raise SystemExit("cannot read shadow status: " + result.stderr.decode()[:500])
-    return json.loads(result.stdout.decode())
+    status = json.loads(result.stdout.decode())
+    # Deployed releases before 2026-12-09 only expose the all-records oldest,
+    # which includes tombstones deliberately rechecked once per 24 h. Ask the
+    # same DB for active-only oldest so a tombstone cannot make a healthy
+    # active mirror page as stale.
+    if status.get("oldest_active_verified_at") is None:
+        space = status.get("space_id", "default")
+        script = ("python3 - <<'PY'\n"
+                  "import json, os, sqlite3\n"
+                  f"c = sqlite3.connect(os.path.expanduser({M3_DB!r}))\n"
+                  f"r = c.execute('SELECT min(verified_at) FROM records WHERE space=? AND active=1', ({space!r},)).fetchone()\n"
+                  "print(json.dumps({'oldest_active_verified_at': r[0]}))\n"
+                  "PY")
+        extra = ssh(M3_HOST, script)
+        if extra.returncode == 0:
+            try:
+                status["oldest_active_verified_at"] = json.loads(
+                    extra.stdout.decode())["oldest_active_verified_at"]
+            except (ValueError, KeyError, TypeError):
+                pass
+    return status
 
 
 def alert_inputs(status, stats, backups, probe):
@@ -369,12 +391,14 @@ def evaluate_alerts(status, stats, backups, runs, probe):
         raise ValueError("probe state is required; omitting it would silently skip the "
                          "only threshold that looks outside the mirror")
     alerts = []
-    oldest = status.get("oldest_verified_at")
+    oldest = status.get("oldest_active_verified_at")
+    if oldest is None:
+        oldest = status.get("oldest_verified_at")
     if oldest:
         age_hours = (datetime.datetime.now().timestamp() - oldest) / 3600
         if age_hours > MAX_OLDEST_VERIFY_HOURS:
             alerts.append({"code": "stale_verification", "severity": "high",
-                           "detail": f"oldest verified record is {age_hours:.1f}h old "
+                           "detail": f"oldest active verified record is {age_hours:.1f}h old "
                                      f"(budget {MAX_OLDEST_VERIFY_HOURS}h)"})
     silence = stats.get("seconds_since_last_run")
     if silence is not None and silence > MAX_SILENCE_MINUTES * 60:
@@ -465,7 +489,7 @@ def render_markdown(stats, status, backups, alerts, generated_at, disk=None, han
               "| 指标 | 实测 |", "| --- | --- |",
               f"| 记录 total / active | {status.get('total')} / {status.get('active')} |",
               f"| unhydrated | {(status.get('sync') or {}).get('unhydrated')} |",
-              f"| 最旧验证时间 | {datetime.datetime.fromtimestamp(status['oldest_verified_at']).isoformat(timespec='seconds') if status.get('oldest_verified_at') else None} |",
+              f"| 最旧 active 验证时间 | {datetime.datetime.fromtimestamp(status.get('oldest_active_verified_at') or status['oldest_verified_at']).isoformat(timespec='seconds') if (status.get('oldest_active_verified_at') or status.get('oldest_verified_at')) else None} |",
               f"| 检索索引 | {status.get('search_index', {}).get('state')}"
               f"（indexed {status.get('search_index', {}).get('indexed')}） |",
               f"| 契约覆盖 | project {status.get('contract', {}).get('project_assigned')}"

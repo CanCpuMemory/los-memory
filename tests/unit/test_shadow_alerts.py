@@ -70,6 +70,7 @@ def healthy():
     status = {
         "total": 2419,
         "oldest_verified_at": now - 3600,
+        "oldest_active_verified_at": now - 3600,
         "metering": {"errors": 0, "window_hours": 24},
         "search_index": {"state": "ready"},
         "contract": {"project_assigned": 615},
@@ -85,7 +86,7 @@ def healthy():
 def codes_for(report, **breaks):
     status, stats, backups, runs, probe = healthy()
     for key, value in breaks.items():
-        if key in ("oldest_verified_at", "metering", "search_index", "contract", "total"):
+        if key in ("oldest_verified_at", "oldest_active_verified_at", "metering", "search_index", "contract", "total"):
             status[key] = value
         elif key in ("seconds_since_last_run",):
             stats[key] = value
@@ -107,7 +108,14 @@ def test_healthy_baseline_fires_nothing(report):
 
 def test_stale_verification_fires(report):
     old = datetime.datetime.now().timestamp() - (report.MAX_OLDEST_VERIFY_HOURS + 1) * 3600
-    assert "stale_verification" in codes_for(report, oldest_verified_at=old)
+    assert "stale_verification" in codes_for(report, oldest_active_verified_at=old)
+
+
+def test_stale_verification_ignores_inactive_tombstones(report):
+    old = datetime.datetime.now().timestamp() - (report.MAX_OLDEST_VERIFY_HOURS + 1) * 3600
+    fresh = datetime.datetime.now().timestamp() - 3600
+    assert "stale_verification" not in codes_for(
+        report, oldest_verified_at=old, oldest_active_verified_at=fresh)
 
 
 def test_sync_silent_fires(report):
