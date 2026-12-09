@@ -1,5 +1,43 @@
 # TODO
 
+## 2026-12-09 未完成与待办（P0 / B2a / B3 / adapter）
+
+- [x] P0 监控修复已收口：`CanCpuMemory/los-memory#2`（`235d0d4`）与 `LosEcher/dsh-memory-inject#1`（`a6af521`）均已合并；inject 115 tests 通过。
+- [x] B2a 评测修复与 lexical fast path 已合入：`CanCpuMemory/los-memory#3`（`05ebbd1`）；默认 `--fusion auto`，字面前缀 0 违规。
+- [x] B3 写运行时已合入：`CanCpuMemory/los-memory#4`（`29e31d9`）；refused replay、`ledger_busy`、`base_revision` 与 N1–N11 运行时测试已进 main。
+- [x] Adapter v1.1 已合并：`LosEcher/dsh-memory-tools#1`（`80eaa22`）；91 tests、smoke、parity 通过。
+- [ ] **B2a 仍未转绿**：40 例 `auto + full` 语义 0.675 / 0.700 / 0.75，`auto + Jina CE` 0.675 / 0.700 / 0.70；字面 recall 1.0、prefix 0。下一步只做查询改写或更强 reranker，按 21 + 40 例双尺子判；不要把 CE 设为默认。
+- [ ] **B3 × adapter 生产回执复验**：生产库已是 schema v2（7,413 units / 0 receipts）；用受控写入带 `client_event_id`，确认 receipt / `replayed` / `base_revision` 冲突路径，再检索命中和同键重放。表存在不等于写入路径已验证。
+- [ ] **本地属性测试环境**：安装 `hypothesis` 或固定含它的测试环境，补跑 `tests/unit/test_ledger_invariants.py`、`tests/unit/test_ledger_properties.py`；当前本地全量是在排除这两个模块和既有 thread-local flaky 后 1,216 passed / 2 skipped。
+- [ ] **B6/B7 cutover 尚未开始**：没有可合并的 B6/B7 分支、白名单或回滚脚本；下面单列阻塞与回滚前提。
+
+### B6 读路径切换：阻塞项
+
+- 每查询形态至少 **30 条真实查询**，只计非 `cli` 来源（DSH 份额单列）；当前只有 tap 采集面，不能拿 CLI 探针或重复查询凑数。
+- 人类抽检至少 **20 条**答案；`nowledge_only` 不得造成漏检；fallback 触发次数必须可见。
+- `tap → compare-pending` 的异步对照尚未接；需要 M3 drain 读 M1 tap 再问主库。
+- 依赖 B2/B4/B5；B2 仍红，B6 不能启动。
+- 读路径客户端/查询形态 allowlist 尚未实现；现有 `b6_query_forms.py` 只出闸门数字，不改路由。
+
+### B6 读路径切换：回滚前提
+
+- 删除或恢复客户端 MCP/路由条目即可回到纯 Nowledge 读；回滚前保留旧读路径和 fallback 计数。
+- 新库缺记录时必须走 fallback，不能返回空结果冒充“没有记忆”；回滚后验证同一查询不再空。
+- 回滚不迁移数据，但必须确认旧读路径仍可访问、权限/项目过滤未变。
+
+### B7 写入口切换：阻塞项
+
+- 依赖 B3、B6 与 P6 六条门槛；用户明确给出切换窗口后才启动。
+- 冻结 Nowledge 正式写、补齐最后增量、记录 cutover epoch；只保留一个主写入口，禁止双写。
+- B7 写入口/客户端 allowlist 尚未实现；`~/.dsh/memory-inject/dw-allowlist.json` 是 P5/dual-write 的旧直写例外，不是 B7 的写白名单，不能直接复用。
+- Nowledge 只读保留至少 14 天；RPO ≤24h / RTO ≤1h 必须实测并演练，不能只写在设计里。
+
+### B7 写入口切换：回滚前提
+
+- 先冻结新库写入 → 导出切换后的规范事件 → 按 ID/revision/正文摘要/作用域/生命周期显式映射并验证 → 回灌旧库 → 恢复旧库写入。
+- 回滚前保留旧库只读窗口和备份；回滚后重放擦除清单，确认被删记忆不复活。
+- RPO ≤24h / RTO ≤1h；回退演练必须在隔离环境成功一次。当前没有可执行的回滚脚本，不能把设计文档当成回滚面。
+
 ## Dual-track migration (approved 2026-09-26)
 
 - [x] Isolated canonical Nowledge mirror, revision history, refresh receipts and read-only SSH MCP.
