@@ -10,7 +10,8 @@
 ### 优先级（P0 → P2 → Blocked）
 
 - [x] **[P0] B3 × adapter 受控临时库回执验证**：已验证 `client_event_id` 首写、同键重放（同 receipt）、`base_revision` 冲突与冲突重放；adapter 最小 CI（测试/parity/smoke）已加，GitHub run 48333487639 通过。
-- [ ] **[P0] B3 × adapter 生产回执复验**：生产库仍是 schema v2（7,413 units / 0 receipts）；在明确窗口写入、重启后确认 receipt、同键重放、`base_revision` 冲突和 `ledger_busy` 重试。
+- [x] **[P0] B3 × adapter 生产回执复验（四项已验，残留两项另列）**：在生产库 `~/.local/share/los-memory/service.sqlite3`（schema v2）实测——①带 `client_event_id` 首写即落 receipt（`receipt_1750134d71a5e98d`，stages=canonical+lexical，`semantic_unavailable` 降级如实报）；②同键同载荷重放返回**同一 receipt_id**，且库内该 digest 只有 1 条 revision（没有重复写）；③同键异载荷被 `idempotency_conflict` 拒绝；④`base_revision=999` 时 `revision_conflict`、正确 base 时 revision 2 落库（`receipt_5c1e9f30baedf8e4`）。**拒绝尝试同样落 `state=refused` 回执**，所以之后同键换载荷也被挡——这是 B3 的 refused-replay 语义，不是 bug。测试条目已 archive（`unit_773e02de34c6`）。
+- [ ] **[P0 残留] 生产回执复验差的两项**：①**重启后 receipt 仍可读**——需一次服务/宿主重启后 `mem receipt --event-id p0-receipt-verify-20261210-01` 复读（本轮未重启，不能推断）；②**`ledger_busy` 重试**——需制造双连接写竞争，单连接跑通不构成证据。
 - [ ] **[P1] B2a 仍未转绿**：40 例 `auto + full` 语义 0.675 / 0.700 / 0.75，`auto + Jina CE` 0.675 / 0.700 / 0.70；字面 recall 1.0、prefix 0。下一步只做查询改写或更强 reranker，按 21 + 40 例双尺子判；不要把 CE 设为默认。
 - [ ] **[P2] 本地属性测试环境**：安装 `hypothesis` 或固定含它的测试环境，补跑 `tests/unit/test_ledger_invariants.py`、`tests/unit/test_ledger_properties.py`；当前本地全量是在排除这两个模块和既有 thread-local flaky 后 1,216 passed / 2 skipped。
 - [ ] **[Blocked] B6/B7 cutover 尚未开始**：没有可合并的 B6/B7 分支、白名单或回滚脚本；下面单列阻塞与回滚前提。
@@ -42,7 +43,7 @@
 - 回滚前保留旧库只读窗口和备份；回滚后重放擦除清单，确认被删记忆不复活。
 - RPO ≤24h / RTO ≤1h；回退演练必须在隔离环境成功一次。当前没有可执行的回滚脚本，不能把设计文档当成回滚面。
 
-### Codex 评审结论（2026-12-09）
+### Codex 评审结论（2026-12-09，已完成）
 
 - 当前只能做 **dry-run / fail-closed 的切换控制面脚手架**，不能启动 B6/B7；B2 仍红，B6 依赖不满足。
 - B6 读路径 allowlist 与 B7 写入口 allowlist 必须分开建模；`~/.dsh/memory-inject/dw-allowlist.json` 只可借鉴审计字段，不能复用为 B7 授权源。
