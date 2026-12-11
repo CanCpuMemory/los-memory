@@ -355,14 +355,38 @@ def verdict_importer_alive(age_seconds: float | None,
     )
 
 
+def _render_ts(row: dict[str, Any]) -> _dt.datetime | None:
+    """Parse a render row's ``ts``; naive timestamps are treated as UTC."""
+    raw = row.get("ts")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = _dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=_dt.timezone.utc)
+
+
 def verdict_render_health(rows: list[dict[str, Any]],
                           hours: float = RENDER_WINDOW_HOURS) -> tuple[str, str]:
-    """Every inject render in the window must have succeeded.
+    """Inject renders: a failure fails only while it is *unresolved* or *recurring*.
 
-    ``volume`` only reads the newest row, so a single failed render (snapshot
-    timeout) is invisible there. A failed render means the model's whole memory
-    segment was dropped for that turn — downstream that is indistinguishable from
-    "nothing was remembered", which is why it is a failure and not a warning.
+    ``volume`` only reads the newest row, so a failed render (snapshot timeout) is
+    invisible there. A failed render means the model's whole memory segment was
+    dropped for that turn — downstream that is indistinguishable from "nothing
+    was remembered".
+
+    **Why "any failure in 24 h" was wrong** (measured 2026-12-11): this job polls
+    every 15 minutes with a 24 h window, so ONE failed render out of 275 turned
+    into 48 + 31 consecutive fail verdicts and 22 hourly Feishu pages while the
+    failure itself had already been recovered by the next render. A single event
+    must not be re-reported for a day by a poller. The rule is now:
+
+    * ``>= 2`` failed renders in the window → fail (a recurrence, not a blip);
+    * exactly 1 → fail only if it is the newest render, or if nothing rendered
+      successfully after it (same-second ties count as unresolved — no evidence
+      of recovery); otherwise pass, naming the timestamp that recovered it;
+    * ``ts`` missing/unparseable on a failure → fail (cannot prove recovery).
     """
     if not rows:
         return STATE_NA, f"no inject render in the last {hours:.0f} h (no session asked for a prompt)"
@@ -370,7 +394,23 @@ def verdict_render_health(rows: list[dict[str, Any]],
     if not bad:
         return STATE_PASS, f"all {len(rows)} inject renders ok in the last {hours:.0f} h"
     detail = ", ".join(f"{str(row.get('ts'))[:19]}:{row.get('error') or 'unknown'}" for row in bad[:4])
-    return STATE_FAIL, f"{len(bad)} of {len(rows)} inject render(s) failed in the last {hours:.0f} h ({detail})"
+    if len(bad) >= 2:
+        return STATE_FAIL, (
+            f"{len(bad)} of {len(rows)} inject render(s) failed in the last {hours:.0f} h "
+            f"(连续 2 次以上按复发处理，不是单发事故: {detail})"
+        )
+    newest_good = max((ts for ts in (_render_ts(r) for r in rows if r.get("ok") is True) if ts), default=None)
+    newest_bad = max((ts for ts in (_render_ts(r) for r in bad) if ts), default=None)
+    recovered = newest_bad is not None and newest_good is not None and newest_bad < newest_good
+    if not recovered:
+        return STATE_FAIL, (
+            f"1 of {len(rows)} inject render(s) failed and nothing has rendered successfully since "
+            f"(仍未恢复; {detail})"
+        )
+    return STATE_PASS, (
+        f"1 of {len(rows)} inject render(s) failed at {str(newest_bad)[:19]} but {str(newest_good)[:19]} "
+        f"rendered ok right after it (单次失败已恢复，不算复发: {detail})"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -1038,10 +1078,20 @@ def self_test() -> int:
     t("importer alive: log unreadable", verdict_importer_alive(None), STATE_NA)
 
     ok_render = {"ts": "2026-11-16T00:00:00Z", "mode": "inject", "ok": True}
+    ok_after = {**ok_render, "ts": "2026-11-16T01:00:00Z"}
     t("render health: all ok", verdict_render_health([ok_render, ok_render]), STATE_PASS)
     t("render health: one timeout (negative control)",
       verdict_render_health([ok_render, {**ok_render, "ok": False, "error": "timeout"}]), STATE_FAIL)
     t("render health: empty window", verdict_render_health([]), STATE_NA)
+    t("render health: single failure recovered later is NOT re-reported for 24 h",
+      verdict_render_health([{**ok_render, "ok": False, "error": "timeout"}, ok_after]), STATE_PASS)
+    t("render health: two failures are a recurrence even after recovery (negative control)",
+      verdict_render_health([{**ok_render, "ok": False}, {**ok_render, "ts": "2026-11-16T00:30:00Z", "ok": False},
+                             ok_after]), STATE_FAIL)
+    t("render health: failure newer than the last success is unresolved (negative control)",
+      verdict_render_health([ok_render, {**ok_render, "ts": "2026-11-16T02:00:00Z", "ok": False}]), STATE_FAIL)
+    t("render health: failure without a timestamp cannot prove recovery (negative control)",
+      verdict_render_health([ok_after, {"ok": False, "error": "timeout"}]), STATE_FAIL)
 
     # cutover-phase rules ----------------------------------------------------
     zeros = {k: 0 for k in base}
